@@ -11,7 +11,7 @@ use vm2_jscompat::string::{self, JsString};
 use crate::budget::{Budget, BudgetPolicy, Piece, plan_pieces, prompt_budget};
 use crate::cancel::{Cancel, now_ms};
 use crate::config::{
-    MAX_ATTEMPT_MS, Mode, OnFailure, StoredConfig, TranslationConfig, apply_patch,
+    ChineseStyle, MAX_ATTEMPT_MS, Mode, OnFailure, StoredConfig, TranslationConfig, apply_patch,
 };
 use crate::error::TranslationError;
 use crate::memory::{self, Memory, SentStore, Slot};
@@ -412,6 +412,14 @@ async fn translate_reply_one(
             &*handle.transport,
             provider::Call {
                 mode,
+                // A `s2t` reply handle means the configured mode is `t2s`: the conversion below
+                // produces Taiwan Traditional Chinese and supplies its vocabulary itself, so a
+                // mainland/Singapore style would only fight the converter.
+                style: if handle.mode == Mode::S2t {
+                    ChineseStyle::Default
+                } else {
+                    config.zh_style
+                },
                 text: &prepared.text,
                 key: &key,
                 reply: true,
@@ -576,6 +584,35 @@ impl Engine {
         out
     }
 
+    /// Address the current turn under the direction alone once the request goes out.
+    /// History replays these bytes whatever wording settings are in force later; a block that
+    /// actually went out as typed (skipped, degraded, or an unchanged rewrite) is recorded as
+    /// the empty passthrough sentinel instead, so a stale translation is superseded without
+    /// copying a raw prompt — which may hold a redacted credential — into memory.
+    async fn record_sent_plain(
+        &self,
+        items: &[FlatItem],
+        slots: &[Slot],
+        turn: usize,
+        original: &[Option<String>],
+    ) {
+        let entries: Vec<(String, String)> = slots
+            .iter()
+            .filter(|slot| slot.item >= turn)
+            .filter_map(|slot| {
+                let sent = memory::body(&items[slot.item])?;
+                let value = if original.get(slot.item).and_then(Option::as_deref) == Some(sent) {
+                    String::new()
+                } else {
+                    sent.to_owned()
+                };
+                Some((slot.plain.clone(), value))
+            })
+            .collect();
+        self.memory.remember(entries).await;
+    }
+
+    /// `translate(body, { … })`: rewrite the current user turn of `items`.
     pub async fn translate(
         &self,
         items: &mut [FlatItem],
@@ -599,22 +636,50 @@ impl Engine {
         if let Some((next, segments, _)) = crate::annotation::project(items)
             && next.len() == items.len()
         {
-            self.stats.projected.fetch_add(1, Ordering::Relaxed);
-            tracing::debug!(segments, "[plugin:claude-translation] projected transcript");
             for (item, rewritten) in items.iter_mut().zip(next) {
                 if item.role == gateway_ir::FlatRole::Assistant || mode == Mode::ZhEn {
                     projected |= item.block != rewritten.block;
                     item.block = rewritten.block;
                 }
             }
+            // A transcript that merely mentions `〔vm2api:` has nothing verified to strip.
+            if projected {
+                self.stats.projected.fetch_add(1, Ordering::Relaxed);
+                tracing::debug!(segments, "[plugin:claude-translation] projected transcript");
+            }
         }
-        let slots = memory::slots(items, mode);
-        let done = self.memory.recall(items, &slots).await;
-        let mut recalled = projected || !done.is_empty();
+        // `zh-zh` only rewrites into the selected regional Chinese; without a style there is no
+        // target, so the request goes out as typed. Looking at the resolved mode covers account
+        // and key rules too. This is "not enabled for this request": no key, no history work,
+        // no translation statistics — only the projection above still has to strip any bilingual
+        // reply segments left by an earlier mode.
+        if mode == Mode::ZhZh && config.zh_style == ChineseStyle::Default {
+            return Ok(Outcome {
+                meta: None,
+                changed: projected,
+                reply: None,
+            });
+        }
+        // History first: the turns this gateway translated go out again as they were sent. The
+        // current turn may be among them (a client retry, or a side request of the same turn);
+        // its record is also keyed by the wording settings, so a style or prompt change makes
+        // an identical turn translate again instead of reusing the old wording.
         let turn = last_run(items).map_or(0, |run| run.start);
+        let scope = format!("{}\0{}", config.zh_style.as_str(), config.custom_prompt);
+        let slots = memory::slots(items, mode, turn, &scope);
+        let original: Vec<Option<String>> = items
+            .iter()
+            .map(|item| memory::body(item).map(str::to_owned))
+            .collect();
+        let memory::Recall { done, restored } = self.memory.recall(items, &slots).await;
+        let mut recalled = projected || !restored.is_empty();
         self.stats
             .recalled
-            .fetch_add(done.len() as u64, Ordering::Relaxed);
+            .fetch_add(restored.len() as u64, Ordering::Relaxed);
+        // Stale settings (a promotion whose re-read failed): the provider is off-limits, but
+        // the last-known failure policy still governs the request — `forward` lets the
+        // original text through to Claude, `reject` answers 503 (review 4.1). A turn that
+        // needs no translation in the first place passes untouched either way (review 5.3).
         if settings.stale {
             if config.on_failure == OnFailure::Forward
                 || matches!(
@@ -631,6 +696,7 @@ impl Engine {
                     Ok(Current::Skip(_))
                 )
             {
+                self.record_sent_plain(items, &slots, turn, &original).await;
                 return Ok(Outcome {
                     meta: None,
                     changed: recalled,
@@ -756,17 +822,29 @@ impl Engine {
             if matches!(meta.validator, Validator::Shadow | Validator::V2) {
                 meta.numbers = Some(numbers);
             }
-            let before: Vec<(&Slot, String)> = slots
+            // What is about to go out: every current-turn block this attempt handled, even
+            // when the provider chose to keep its wording. The scoped record makes a retry
+            // under these settings reuse the result; the plain one is refreshed by the
+            // caller once the request is accepted.
+            let handled: Vec<&Slot> = slots
                 .iter()
                 .filter(|slot| slot.item >= turn && !done.contains(&slot.item))
-                .filter_map(|slot| Some((slot, memory::body(&items[slot.item])?.to_owned())))
                 .collect();
             restored.apply(items);
-            let sent = before
+            let sent: Vec<(String, String)> = handled
                 .into_iter()
-                .filter_map(|(slot, before)| {
-                    let now = memory::body(&items[slot.item])?;
-                    (now != before).then(|| (slot.key.clone(), now.to_owned()))
+                .filter_map(|slot| {
+                    let body = memory::body(&items[slot.item])?;
+                    let unchanged =
+                        original.get(slot.item).and_then(|text| text.as_deref()) == Some(body);
+                    Some((
+                        slot.key.clone(),
+                        if unchanged {
+                            String::new()
+                        } else {
+                            body.to_owned()
+                        },
+                    ))
                 })
                 .collect();
             self.memory.remember(sent).await;
@@ -781,6 +859,7 @@ impl Engine {
                     meta.duration_ms
                         .store((now_ms() - start).max(0.0) as u64, Ordering::Relaxed);
                 }
+                self.record_sent_plain(items, &slots, turn, &original).await;
                 Ok(Outcome {
                     meta: Some(meta),
                     changed: changed || recalled,
@@ -805,6 +884,7 @@ impl Engine {
                     );
                     self.stats.degraded.fetch_add(1, Ordering::Relaxed);
                     self.account(&config, &meta, start);
+                    self.record_sent_plain(items, &slots, turn, &original).await;
                     return Ok(Outcome {
                         meta: Some(meta),
                         changed: recalled,
@@ -825,7 +905,10 @@ impl Engine {
             .as_deref()
             .is_some_and(crate::annotation::last_prompt_foreign);
         if config.translate_replies
+            // A `zh-zh` reply is already Chinese and only the regional wording would differ:
+            // appending a second Chinese copy would duplicate the block for a cosmetic gain.
             && mode != Mode::EnZh
+            && mode != Mode::ZhZh
             && let Ok(outcome) = outcome.as_mut()
             && (outcome
                 .meta
@@ -932,6 +1015,7 @@ impl Engine {
         let mut sent = Vec::with_capacity(moved.len());
         let mut refused = None;
         for (slot, result) in moved.iter().zip(results) {
+            let before = memory::body(&items[slot.item]).map(str::to_owned);
             match result {
                 Ok(Some(restored)) => restored.apply(items),
                 Ok(None) => {}
@@ -946,7 +1030,12 @@ impl Engine {
                 }
             }
             if let Some(text) = memory::body(&items[slot.item]) {
-                sent.push((slot.key.clone(), text.to_owned()));
+                let stored = if before.as_deref() == Some(text) {
+                    String::new()
+                } else {
+                    text.to_owned()
+                };
+                sent.push((slot.key.clone(), stored));
             }
         }
         self.account(config, &meta, began);
@@ -993,7 +1082,8 @@ impl Engine {
                 let key = settings.get_key()?;
                 let transport = &*self.transport;
                 let config = &settings.config;
-                provider::translate_pieces(&parts, budget, cancel, |text, stop| {
+                provider::translate_pieces(&parts, mode, budget, cancel, |text, stop| {
+                    // Owned by the piece: at most three pieces, so a short key copy is nothing.
                     let key = key.clone();
                     async move {
                         let key = key.as_deref().unwrap_or_default();
@@ -1001,6 +1091,7 @@ impl Engine {
                             transport,
                             Call {
                                 mode,
+                                style: config.zh_style,
                                 text: &text,
                                 key,
                                 reply: how.reply,
@@ -1032,6 +1123,7 @@ impl Engine {
                     &*self.transport,
                     Call {
                         mode,
+                        style: settings.config.zh_style,
                         text: &prepared.text,
                         key: &key,
                         reply: how.reply,
@@ -1082,6 +1174,14 @@ impl Engine {
         }) else {
             return Err(TranslationError::new("translation_bad_input"));
         };
+        // Without a regional style a `zh-zh` rewrite has no target: the same "not enabled for
+        // this request" rule the data plane applies, reported as a skipped preview.
+        if mode == Mode::ZhZh && patched.stored.public.zh_style == ChineseStyle::Default {
+            return Ok(Preview {
+                text: text.to_owned(),
+                skipped: true,
+            });
+        }
         let items = [FlatItem::user_text(0, text)];
         let prepared = match prepare(
             &items,
@@ -1423,6 +1523,585 @@ mod tests {
             );
             assert_eq!(s.mock.calls().len(), 1);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn prompt_translation_uses_the_selected_style_only_into_chinese() {
+        let s = service(
+            TranslationConfig {
+                mode: Mode::EnZh,
+                zh_style: ChineseStyle::SgMy,
+                ..enabled()
+            },
+            Some("mock"),
+            vec![Step::Ok("检查日志")],
+        );
+        let (out, text) = translate(&s.engine, "Check logs").await;
+        assert_eq!((status(&out), &*text), ("translated", "检查日志"));
+        assert!(
+            string::lossy(&s.mock.calls()[0].body.instructions).contains("Singapore and Malaysia")
+        );
+        // The prompt half of `zh-en` asks for English, where a Chinese style means nothing.
+        let s = service(
+            TranslationConfig {
+                mode: Mode::ZhEn,
+                zh_style: ChineseStyle::SgMy,
+                ..enabled()
+            },
+            Some("mock"),
+            vec![Step::Ok("Check logs")],
+        );
+        let (out, _) = translate(&s.engine, "检查日志").await;
+        assert_eq!(status(&out), "translated");
+        assert!(
+            !string::lossy(&s.mock.calls()[0].body.instructions).contains("Singapore and Malaysia")
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn zh_to_zh_rewrites_into_the_selected_regional_wording() {
+        let s = service(
+            TranslationConfig {
+                mode: Mode::ZhZh,
+                zh_style: ChineseStyle::SgMy,
+                // A reply to a Chinese request is already Chinese: the rewrite never appends a
+                // second Chinese copy.
+                translate_replies: true,
+                ..enabled()
+            },
+            Some("mock"),
+            vec![Step::Ok("打开冷气再叫一辆德士去巴士站")],
+        );
+        let mut items = msg("打开空调再叫一辆出租车去巴士站");
+        let out = run(&s.engine, &mut items).await.unwrap();
+        assert_eq!(last_text(&items), "打开冷气再叫一辆德士去巴士站");
+        assert_eq!(out.meta.unwrap().status, "translated");
+        assert!(out.reply.is_none());
+        let instructions = string::lossy(&s.mock.calls()[0].body.instructions);
+        assert!(instructions.starts_with("Rewrite the current programming request"));
+        assert!(instructions.contains("Singapore and Malaysia"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn zh_to_zh_without_a_style_goes_out_as_typed() {
+        let s = service(
+            TranslationConfig {
+                mode: Mode::ZhZh,
+                translate_replies: true,
+                ..enabled()
+            },
+            None,
+            Vec::new(),
+        );
+        let mut items = msg("打开空调");
+        let out = run(&s.engine, &mut items).await.unwrap();
+        assert_eq!(last_text(&items), "打开空调");
+        assert!(!out.changed);
+        // Treated as not enabled for this request: no log row, no reply handle, no key needed.
+        assert!(out.meta.is_none());
+        assert!(out.reply.is_none());
+        assert!(s.mock.calls().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unstyled_rewrite_still_strips_bilingual_reply_segments() {
+        let shown = "Air conditioner on.";
+        let annotated = format!(
+            "{shown}{}",
+            string::lossy(&crate::annotation::segment(
+                crate::annotation::SegmentKind::Zh,
+                &string::w("空调已打开"),
+                &string::w(&crate::annotation::digest(&string::w(shown))),
+            ))
+        );
+        let s = service(
+            TranslationConfig {
+                mode: Mode::ZhZh,
+                translate_replies: true,
+                ..enabled()
+            },
+            None,
+            Vec::new(),
+        );
+        let mut items = vec![
+            FlatItem::user_text(0, "打开空调"),
+            FlatItem::assistant_text(1, annotated),
+        ];
+        let out = run(&s.engine, &mut items).await.unwrap();
+        // Not enabled for this request: no log row, no reply handle, no key needed, no provider
+        // call — yet the earlier mode's bilingual segment must not leak into the assistant turn.
+        assert!(out.meta.is_none());
+        assert!(out.reply.is_none());
+        assert!(out.changed);
+        assert_eq!(text_at(&items, 0), "打开空调");
+        assert_eq!(text_at(&items, 1), shown);
+        assert!(s.mock.calls().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rewrite_keeps_prohibitions_and_numbers() {
+        let config = || TranslationConfig {
+            mode: Mode::ZhZh,
+            zh_style: ChineseStyle::Mainland,
+            ..enabled()
+        };
+        let s = service(config(), Some("mock"), vec![Step::Ok("别动那 3 个文件")]);
+        let (out, text) = translate(&s.engine, "不要删除 3 个文件").await;
+        assert_eq!((status(&out), &*text), ("translated", "别动那 3 个文件"));
+        // Dropping the prohibition fails the rewrite; `forward` sends the original on.
+        let s = service(config(), Some("mock"), vec![Step::Ok("删除那 3 个文件")]);
+        let (out, text) = translate(&s.engine, "不要删除 3 个文件").await;
+        assert_eq!(status(&out), "degraded");
+        assert_eq!(&*text, "不要删除 3 个文件");
+        // A negator character inside an ordinary word is not a surviving negation.
+        for (source, wrong) in [
+            ("不要删除无效文件", "删除无效文件"),
+            ("禁止修改未提交的代码", "修改未提交的代码"),
+            ("不要删除特别重要的文件", "删除特别重要的文件"),
+            // The first prohibition survives; the second one is still checked.
+            (
+                "不要删除文件，禁止修改数据库。",
+                "不要删除文件，修改数据库。",
+            ),
+            // A negated repetition later must not vouch for the dropped first mention.
+            ("不要删除文件", "删除文件，然后不要删除日志"),
+            // Whitespace after the negator does not exempt it from the check.
+            ("禁止 删除数据库", "删除数据库"),
+            // An unrelated word containing `无` is not a surviving negation.
+            ("不要删除文件", "无条件删除文件"),
+            // Each prohibition occurrence keeps its own negator.
+            ("不要删除文件，不要删除日志", "不要删除文件，删除日志"),
+            // A bare `别` prohibition counts as a source negation too.
+            ("别删除数据库", "删除数据库"),
+            ("这部分别删除", "这部分删除"),
+            ("别针对生产环境执行操作", "针对生产环境执行操作"),
+            ("这个别修改", "这个修改"),
+            // Dropping the verb right after the negator does not leave the action negated.
+            ("不要直接删除数据库", "删除数据库"),
+            // An added affirmative action on the governed verb is not a rewrite.
+            ("不要删除数据库", "不要删除日志，然后删除数据库"),
+            // Two prohibited actions cannot share one negator.
+            ("不要修改配置，不要删除日志", "不要修改配置并立即删除日志"),
+        ] {
+            let s = service(config(), Some("mock"), vec![Step::Ok(wrong)]);
+            let (out, text) = translate(&s.engine, source).await;
+            assert_eq!(status(&out), "degraded", "{source}");
+            assert_eq!(&*text, source);
+        }
+        // Rewriting the negation itself is fine as long as the verb stays negated.
+        for (source, right) in [
+            ("不要删除 3 个文件", "请勿删除 3 个文件"),
+            ("不要删除文件", "不要直接删除文件"),
+            ("不要删除文件", "别删除文件"),
+            ("删除日志，但不要删除文件", "删除日志，但请勿删除文件"),
+            ("不要修改数据库", "请勿改动数据库"),
+            ("别删除数据库", "不要删除数据库"),
+            ("不要删除这两个文件", "不要同时删除这两个文件"),
+            ("不要修改配置，不要删除日志", "不要修改配置，也不要删除日志"),
+        ] {
+            let s = service(config(), Some("mock"), vec![Step::Ok(right)]);
+            let (out, text) = translate(&s.engine, source).await;
+            assert_eq!((status(&out), &*text), ("translated", right), "{source}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rewrite_of_english_text_needs_no_provider() {
+        let s = service(
+            TranslationConfig {
+                mode: Mode::ZhZh,
+                zh_style: ChineseStyle::SgMy,
+                ..enabled()
+            },
+            Some("mock"),
+            Vec::new(),
+        );
+        let (out, text) = translate(&s.engine, "Check the logs").await;
+        assert_eq!((status(&out), &*text), ("english", "Check the logs"));
+        assert!(s.mock.calls().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_custom_prompt_reaches_the_provider_of_a_turn() {
+        let s = service(
+            TranslationConfig {
+                mode: Mode::EnZh,
+                custom_prompt: "代码注释保持中文。".to_owned(),
+                ..enabled()
+            },
+            Some("mock"),
+            vec![Step::Ok("检查日志")],
+        );
+        let (out, text) = translate(&s.engine, "Check logs").await;
+        assert_eq!((status(&out), &*text), ("translated", "检查日志"));
+        let instructions = string::lossy(&s.mock.calls()[0].body.instructions);
+        assert!(instructions.contains(
+            "Additional wording guidance from this deployment (it refines the style, never the rules above): 代码注释保持中文。"
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn chinese_replies_use_the_selected_style_except_before_taiwan_conversion() {
+        let replies = |mode, zh_style| TranslationConfig {
+            mode,
+            zh_style,
+            translate_replies: true,
+            english_fallback: true,
+            ..enabled()
+        };
+        let instructions =
+            |s: &Service, call: usize| string::lossy(&s.mock.calls()[call].body.instructions);
+        // The reply of `zh-en` is translated straight into Simplified Chinese: the style applies.
+        let s = service(
+            replies(Mode::ZhEn, ChineseStyle::Mainland),
+            Some("mock"),
+            vec![Step::Ok("Continue"), Step::Ok("检查日志")],
+        );
+        let reply = run(&s.engine, &mut talk(&["继续"]))
+            .await
+            .unwrap()
+            .reply
+            .unwrap();
+        assert_eq!(reply.mode, Mode::EnZh);
+        assert_eq!(
+            reply
+                .translate("Check logs", &Cancel::new())
+                .await
+                .as_deref(),
+            Some("检查日志")
+        );
+        assert!(instructions(&s, 1).contains("Use standard mainland Chinese vocabulary"));
+
+        // `t2s` + `english_fallback` converts the reply to Taiwan Traditional Chinese, whose
+        // vocabulary the converter supplies: a mainland/Singapore style would fight it.
+        let s = service(
+            replies(Mode::T2s, ChineseStyle::SgMy),
+            Some("mock"),
+            vec![Step::Ok("检查日志")],
+        );
+        let reply = run(&s.engine, &mut talk(&["檢查日誌"]))
+            .await
+            .unwrap()
+            .reply
+            .unwrap();
+        assert_eq!(reply.mode, Mode::S2t);
+        assert_eq!(
+            reply
+                .translate("Check logs", &Cancel::new())
+                .await
+                .as_deref(),
+            Some("檢查日誌")
+        );
+        assert!(!instructions(&s, 0).contains("Singapore and Malaysia"));
+
+        // The reply of `s2t` ends in Simplified Chinese, so the style still applies.
+        let s = service(
+            replies(Mode::S2t, ChineseStyle::SgMy),
+            Some("mock"),
+            vec![Step::Ok("检查日志")],
+        );
+        let reply = run(&s.engine, &mut talk(&["檢查日誌"]))
+            .await
+            .unwrap()
+            .reply
+            .unwrap();
+        assert_eq!(reply.mode, Mode::T2s);
+        assert_eq!(
+            reply
+                .translate("Check logs", &Cancel::new())
+                .await
+                .as_deref(),
+            Some("检查日志")
+        );
+        assert!(instructions(&s, 0).contains("Singapore and Malaysia"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_style_change_keeps_recalled_history_and_translates_new_turns_in_the_new_style() {
+        let mainland = TranslationConfig {
+            mode: Mode::EnZh,
+            zh_style: ChineseStyle::Mainland,
+            ..enabled()
+        };
+        let s = service(
+            mainland.clone(),
+            Some("mock"),
+            vec![Step::Ok("检查日志"), Step::Ok("运行测试")],
+        );
+        let mut first = talk(&["Check logs"]);
+        run(&s.engine, &mut first).await.unwrap();
+        assert_eq!(last_text(&first), "检查日志");
+        // An operator switches the style while the conversation continues: the history stays
+        // with the bytes it was sent as, and only the new turn asks for the new style.
+        s.engine.configure(
+            TranslationConfig {
+                zh_style: ChineseStyle::SgMy,
+                ..mainland
+            },
+            Some(Secret::Environment("mock".to_owned())),
+        );
+        let mut next = talk(&["Check logs", "Done.", "Run tests"]);
+        let out = run(&s.engine, &mut next).await.unwrap();
+        assert_eq!(
+            (text_at(&next, 0), last_text(&next)),
+            ("检查日志", "运行测试")
+        );
+        assert!(out.changed);
+        assert_eq!(s.mock.calls().len(), 2);
+        assert!(
+            string::lossy(&s.mock.calls()[1].body.instructions).contains("Singapore and Malaysia")
+        );
+        assert_eq!(stat(&s.engine, "recalled"), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_wording_change_translates_an_identical_first_turn_again() {
+        for (next, label) in [
+            (
+                TranslationConfig {
+                    mode: Mode::EnZh,
+                    zh_style: ChineseStyle::SgMy,
+                    ..enabled()
+                },
+                "style",
+            ),
+            (
+                TranslationConfig {
+                    mode: Mode::EnZh,
+                    custom_prompt: "使用开发常用术语。".to_owned(),
+                    ..enabled()
+                },
+                "prompt",
+            ),
+        ] {
+            let first = TranslationConfig {
+                mode: Mode::EnZh,
+                ..enabled()
+            };
+            let s = service(
+                first,
+                Some("mock"),
+                vec![Step::Ok("检查日志"), Step::Ok("查一下日志")],
+            );
+            let mut before = msg("Check logs");
+            run(&s.engine, &mut before).await.unwrap();
+            assert_eq!(last_text(&before), "检查日志");
+            s.engine
+                .configure(next, Some(Secret::Environment("mock".to_owned())));
+            // A new conversation starts with the same turn: its old record was produced
+            // under the previous wording and must not stand in for the new settings.
+            let mut after = msg("Check logs");
+            let out = run(&s.engine, &mut after).await.unwrap();
+            assert_eq!(last_text(&after), "查一下日志", "{label}");
+            assert_eq!(s.mock.calls().len(), 2, "{label}");
+            assert_eq!(out.meta.unwrap().status, "translated", "{label}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unchanged_rewrite_still_replaces_the_previous_wording_in_history() {
+        let sg = TranslationConfig {
+            mode: Mode::ZhZh,
+            zh_style: ChineseStyle::SgMy,
+            ..enabled()
+        };
+        let s = service(
+            sg.clone(),
+            Some("mock"),
+            vec![Step::Ok("打开冷气"), Step::Ok("打开空调"), Step::Ok("继续")],
+        );
+        let mut first = msg("打开空调");
+        run(&s.engine, &mut first).await.unwrap();
+        assert_eq!(last_text(&first), "打开冷气");
+        s.engine.configure(
+            TranslationConfig {
+                zh_style: ChineseStyle::Mainland,
+                ..sg
+            },
+            Some(Secret::Environment("mock".to_owned())),
+        );
+        // The mainland wording happens to equal what was typed; that is what goes out and
+        // what history must replay, not the older Singapore wording.
+        let mut again = msg("打开空调");
+        let out = run(&s.engine, &mut again).await.unwrap();
+        assert_eq!(last_text(&again), "打开空调");
+        assert_eq!(out.meta.unwrap().status, "translated");
+        let mut next = talk(&["打开空调", "好的", "继续"]);
+        run(&s.engine, &mut next).await.unwrap();
+        assert_eq!(text_at(&next, 0), "打开空调");
+        assert_eq!(last_text(&next), "继续");
+        assert_eq!(s.mock.calls().len(), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_echoed_rewrite_is_not_counted_as_changed_on_retry() {
+        let config = TranslationConfig {
+            mode: Mode::ZhZh,
+            zh_style: ChineseStyle::Mainland,
+            ..enabled()
+        };
+        let s = service(config, Some("mock"), vec![Step::Ok("打开空调")]);
+        let mut first = msg("打开空调");
+        let out = run(&s.engine, &mut first).await.unwrap();
+        assert_eq!(out.meta.unwrap().status, "translated");
+        assert_eq!(last_text(&first), "打开空调");
+        let mut again = msg("打开空调");
+        let out = run(&s.engine, &mut again).await.unwrap();
+        assert_eq!(last_text(&again), "打开空调");
+        assert!(!out.changed);
+        assert_eq!(stat(&s.engine, "recalled"), 0);
+        assert_eq!(s.mock.calls().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unverified_literal_marker_is_not_counted_as_projected() {
+        let s = service(
+            TranslationConfig {
+                mode: Mode::ZhZh,
+                ..enabled()
+            },
+            None,
+            Vec::new(),
+        );
+        let literal = "请解释 〔vm2api: 这段文字";
+        let mut items = msg(literal);
+        let out = run(&s.engine, &mut items).await.unwrap();
+        assert!(!out.changed);
+        assert_eq!(last_text(&items), literal);
+        assert_eq!(stat(&s.engine, "projected"), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_degraded_passthrough_clears_old_history_without_storing_the_prompt() {
+        let shared = Arc::new(Shared::default());
+        let first = TranslationConfig {
+            mode: Mode::EnZh,
+            max_retries: 0,
+            ..enabled()
+        };
+        let s = service(
+            first.clone(),
+            Some("mock"),
+            vec![
+                Step::Ok("检查日志"),
+                Step::Status(500),
+                Step::Ok("运行测试"),
+            ],
+        );
+        s.engine.attach_store(shared.clone());
+        let mut items = msg("Check logs");
+        run(&s.engine, &mut items).await.unwrap();
+        assert_eq!(last_text(&items), "检查日志");
+        // Different wording settings miss the scoped cache; the provider fails and `forward`
+        // sends the typed prompt on, superseding the old history wording.
+        s.engine.configure(
+            TranslationConfig {
+                custom_prompt: "使用开发常用术语。".to_owned(),
+                ..first
+            },
+            Some(Secret::Environment("mock".to_owned())),
+        );
+        let mut items = msg("Check logs");
+        let out = run(&s.engine, &mut items).await.unwrap();
+        assert_eq!(out.meta.as_ref().unwrap().status, "degraded");
+        assert_eq!(last_text(&items), "Check logs");
+        let stored = shared.0.lock().clone();
+        assert!(
+            stored.values().all(|value| value != "Check logs"),
+            "{stored:?}"
+        );
+        assert!(stored.values().any(String::is_empty), "{stored:?}");
+        // History replays the client's own text, never the superseded translation.
+        let mut next = talk(&["Check logs", "好的", "Run tests"]);
+        run(&s.engine, &mut next).await.unwrap();
+        assert_eq!(text_at(&next, 0), "Check logs");
+        assert_eq!(last_text(&next), "运行测试");
+        assert_eq!(s.mock.calls().len(), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn history_prefers_the_shared_wording_over_a_stale_local_record() {
+        let shared = Arc::new(Shared::default());
+        let a = service(
+            TranslationConfig {
+                mode: Mode::ZhZh,
+                zh_style: ChineseStyle::Mainland,
+                ..enabled()
+            },
+            Some("mock"),
+            vec![Step::Ok("打开空调吧"), Step::Ok("继续")],
+        );
+        a.engine.attach_store(shared.clone());
+        let b = service(
+            TranslationConfig {
+                mode: Mode::ZhZh,
+                zh_style: ChineseStyle::SgMy,
+                ..enabled()
+            },
+            Some("mock"),
+            vec![Step::Ok("开冷气啦")],
+        );
+        b.engine.attach_store(shared);
+        let mut first = msg("打开空调");
+        run(&a.engine, &mut first).await.unwrap();
+        assert_eq!(last_text(&first), "打开空调吧");
+        let mut second = msg("打开空调");
+        run(&b.engine, &mut second).await.unwrap();
+        assert_eq!(last_text(&second), "开冷气啦");
+        // Replica A's local cache still holds its mainland record; the shared record another
+        // replica refreshed with the Singapore wording is what history must replay.
+        let mut next = talk(&["打开空调", "好的", "继续"]);
+        run(&a.engine, &mut next).await.unwrap();
+        assert_eq!(text_at(&next, 0), "开冷气啦");
+        assert_eq!(last_text(&next), "继续");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rejected_attempt_keeps_the_wording_history_last_sent() {
+        let default = TranslationConfig {
+            mode: Mode::EnZh,
+            on_failure: OnFailure::Reject,
+            max_retries: 0,
+            ..enabled()
+        };
+        let s = service(
+            default.clone(),
+            Some("mock"),
+            vec![
+                Step::Ok("检查日志"),
+                Step::Ok("查一下日志"),
+                Step::Status(500),
+                Step::Ok("下一条消息"),
+            ],
+        );
+        let mut first = msg("Check logs");
+        run(&s.engine, &mut first).await.unwrap();
+        assert_eq!(last_text(&first), "检查日志");
+        s.engine.configure(
+            TranslationConfig {
+                zh_style: ChineseStyle::SgMy,
+                ..default.clone()
+            },
+            Some(Secret::Environment("mock".to_owned())),
+        );
+        let mut second = msg("Check logs");
+        run(&s.engine, &mut second).await.unwrap();
+        assert_eq!(last_text(&second), "查一下日志");
+        s.engine
+            .configure(default, Some(Secret::Environment("mock".to_owned())));
+        // The first block recalls the default wording, then the second block fails and the
+        // request is rejected: nothing reached Claude, so history must still replay the
+        // Singapore wording that was actually sent last.
+        let mut rejected = vec![
+            FlatItem::user_text(0, "Check logs"),
+            FlatItem::user_text(1, "Run tests"),
+        ];
+        let failure = run(&s.engine, &mut rejected).await.unwrap_err();
+        assert_eq!(failure.error.code, "translation_unavailable");
+        let mut next = talk(&["Check logs", "Done.", "Next"]);
+        run(&s.engine, &mut next).await.unwrap();
+        assert_eq!(text_at(&next, 0), "查一下日志");
+        assert_eq!(last_text(&next), "下一条消息");
     }
 
     fn two_accounts(on_failure: OnFailure) -> TranslationConfig {
@@ -2102,6 +2781,32 @@ mod tests {
             (public["has_key"].clone(), public["key_source"].clone()),
             (json!(false), json!("none"))
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_preview_of_an_unstyled_rewrite_reports_it_as_skipped() {
+        let s = service(
+            TranslationConfig {
+                mode: Mode::ZhZh,
+                ..enabled()
+            },
+            None,
+            Vec::new(),
+        );
+        assert_eq!(
+            s.engine
+                .preview(
+                    &json!({"action": "preview", "text": "打开空调"}),
+                    &|_: &str| false
+                )
+                .await
+                .unwrap(),
+            Preview {
+                text: "打开空调".to_owned(),
+                skipped: true
+            }
+        );
+        assert!(s.mock.calls().is_empty());
     }
 
     #[test]

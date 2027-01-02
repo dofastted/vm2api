@@ -24,6 +24,8 @@ pub enum Mode {
     ZhEn,
     #[serde(rename = "en-zh")]
     EnZh,
+    #[serde(rename = "zh-zh")]
+    ZhZh,
     #[serde(rename = "s2t")]
     S2t,
     #[serde(rename = "t2s")]
@@ -31,12 +33,13 @@ pub enum Mode {
 }
 
 impl Mode {
-    pub const ALL: [Mode; 4] = [Mode::ZhEn, Mode::EnZh, Mode::S2t, Mode::T2s];
+    pub const ALL: [Mode; 5] = [Mode::ZhEn, Mode::EnZh, Mode::ZhZh, Mode::S2t, Mode::T2s];
 
     pub const fn as_str(self) -> &'static str {
         match self {
             Mode::ZhEn => "zh-en",
             Mode::EnZh => "en-zh",
+            Mode::ZhZh => "zh-zh",
             Mode::S2t => "s2t",
             Mode::T2s => "t2s",
         }
@@ -50,6 +53,7 @@ impl Mode {
         match self {
             Mode::ZhEn => Mode::EnZh,
             Mode::EnZh => Mode::ZhEn,
+            Mode::ZhZh => Mode::ZhZh,
             Mode::S2t => Mode::T2s,
             Mode::T2s => Mode::S2t,
         }
@@ -70,6 +74,56 @@ impl std::str::FromStr for Mode {
             .into_iter()
             .find(|mode| mode.as_str() == s)
             .ok_or(())
+    }
+}
+
+/// The Chinese vocabulary a translation into Chinese aims at.
+///
+/// Mainland China and Singapore/Malaysia name everyday things differently (德士/出租车,
+/// 冷气/空调), and a model asked for plain "Chinese" mixes the two. `Default` leaves the provider
+/// prompt untouched, so a deployment that never sets a style sends byte-identical requests.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChineseStyle {
+    /// No instruction: the model picks its own vocabulary.
+    #[default]
+    Default,
+    /// Standard mainland Chinese.
+    Mainland,
+    /// Singapore and Malaysia Chinese.
+    SgMy,
+}
+
+impl ChineseStyle {
+    pub const ALL: [ChineseStyle; 3] = [
+        ChineseStyle::Default,
+        ChineseStyle::Mainland,
+        ChineseStyle::SgMy,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ChineseStyle::Default => "default",
+            ChineseStyle::Mainland => "mainland",
+            ChineseStyle::SgMy => "sg_my",
+        }
+    }
+}
+
+impl std::str::FromStr for ChineseStyle {
+    type Err = ();
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        ChineseStyle::ALL
+            .into_iter()
+            .find(|style| style.as_str() == s)
+            .ok_or(())
+    }
+}
+
+impl std::fmt::Display for ChineseStyle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -168,11 +222,25 @@ impl std::fmt::Display for Protocol {
 /// Below the gateway's 55s silent-window so a translation attempt cannot stall a slot past request lifetime.
 pub const MAX_ATTEMPT_MS: u64 = 50_000;
 
+/// Longest accepted `custom_prompt`, in Unicode scalar values: enough for a few sentences of
+/// operator guidance without inflating every provider request.
+pub const MAX_CUSTOM_PROMPT: usize = 2_000;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct TranslationConfig {
     pub enabled: bool,
     pub mode: Mode,
+    /// Wording the provider should aim at when a request ends in Chinese: a translation
+    /// (`en-zh`), a rewrite (`zh-zh`), or a reply. A no-op for `zh-en` and for `zh-zh` without
+    /// a selected style, which is left untranslated.
+    #[serde(default)]
+    pub zh_style: ChineseStyle,
+    /// Operator guidance appended to every provider request: the current turn, replies and
+    /// panel previews. The built-in rules stay in force. Empty sends the built-in prompt
+    /// byte for byte and never touches local script conversion.
+    #[serde(default)]
+    pub custom_prompt: String,
     pub model: String,
     pub api_base: String,
     pub protocol: Protocol,
@@ -204,6 +272,8 @@ impl Default for TranslationConfig {
         Self {
             enabled: false,
             mode: Mode::ZhEn,
+            zh_style: ChineseStyle::Default,
+            custom_prompt: String::new(),
             model: "deepseek-flash".to_owned(),
             api_base: String::new(),
             protocol: Protocol::Openai,
@@ -242,8 +312,13 @@ impl TranslationConfig {
     }
 
     pub fn needs_provider(&self) -> bool {
-        let needs_cloud =
-            |mode: Mode| !mode.is_local() || (self.translate_replies && self.english_fallback);
+        let needs_cloud = |mode: Mode| match mode {
+            // Without a regional style there is no target to rewrite to, so the request is
+            // left as typed: no provider call, no key.
+            Mode::ZhZh => self.zh_style != ChineseStyle::Default,
+            Mode::S2t | Mode::T2s => self.translate_replies && self.english_fallback,
+            Mode::ZhEn | Mode::EnZh => true,
+        };
         let rules = match self.rule_scope {
             RuleScope::Global => return needs_cloud(self.mode),
             RuleScope::ApiKey => &self.api_key_rules,
@@ -265,6 +340,16 @@ impl TranslationConfig {
         match text(obj, "mode").and_then(|s| s.parse::<Mode>().ok()) {
             Some(mode) => cfg.mode = mode,
             None => cfg.enabled = false,
+        }
+        // A style only ever changes wording, so an unreadable value falls back instead of
+        // disabling the plugin.
+        if let Some(zh_style) = text(obj, "zh_style").and_then(|s| s.parse::<ChineseStyle>().ok()) {
+            cfg.zh_style = zh_style;
+        }
+        // Guidance only ever refines the wording, so an unreadable value falls back to the
+        // built-in prompt instead of disabling the plugin.
+        if let Some(custom_prompt) = text(obj, "custom_prompt").and_then(normalize_custom_prompt) {
+            cfg.custom_prompt = custom_prompt;
         }
         if let Some(on_failure) = text(obj, "on_failure").and_then(|s| s.parse::<OnFailure>().ok())
         {
@@ -337,6 +422,24 @@ fn text<'a>(obj: &'a serde_json::Map<String, Value>, key: &str) -> Option<&'a st
     obj.get(key).and_then(Value::as_str)
 }
 
+/// The stored form of `custom_prompt`: line endings normalized, outer whitespace trimmed, and
+/// free of characters that would break the provider prompt's marker and layout rules.
+/// `None` rejects the value: the lenient load falls back to an empty prompt, a patch fails.
+fn normalize_custom_prompt(value: &str) -> Option<String> {
+    let normalized = value.replace("\r\n", "\n").replace('\r', "\n");
+    let trimmed = normalized.trim();
+    if trimmed.chars().count() > MAX_CUSTOM_PROMPT {
+        return None;
+    }
+    if trimmed
+        .chars()
+        .any(|c| (c.is_control() && c != '\n' && c != '\t') || matches!(c, '⟦' | '⟧'))
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
 fn integer(obj: &serde_json::Map<String, Value>, key: &str, min: u64, max: u64) -> Option<u64> {
     let n = obj.get(key)?.as_f64()?;
     (n.fract() == 0.0 && n >= min as f64 && n <= max as f64).then_some(n as u64)
@@ -389,6 +492,18 @@ pub fn apply_patch(previous: &StoredConfig, patch: &Value) -> Result<Patched, Tr
         cfg.mode = v
             .as_str()
             .and_then(|s| s.parse::<Mode>().ok())
+            .ok_or_else(bad_config)?;
+    }
+    if let Some(v) = obj.get("zh_style") {
+        cfg.zh_style = v
+            .as_str()
+            .and_then(|s| s.parse::<ChineseStyle>().ok())
+            .ok_or_else(bad_config)?;
+    }
+    if let Some(v) = obj.get("custom_prompt") {
+        cfg.custom_prompt = v
+            .as_str()
+            .and_then(normalize_custom_prompt)
             .ok_or_else(bad_config)?;
     }
     for (key, field) in BOOL_FIELDS {
@@ -789,5 +904,127 @@ mod tests {
             assert_eq!(mode.is_local(), matches!(mode, Mode::S2t | Mode::T2s));
         }
         assert!("zh-cn".parse::<Mode>().is_err());
+    }
+
+    #[test]
+    fn chinese_styles_round_trip() {
+        for style in ChineseStyle::ALL {
+            assert_eq!(style.as_str().parse::<ChineseStyle>(), Ok(style));
+            assert_eq!(serde_json::to_value(style).unwrap(), json!(style.as_str()));
+        }
+        assert_eq!(ChineseStyle::default().as_str(), "default");
+        assert!("sg-my".parse::<ChineseStyle>().is_err());
+    }
+
+    #[test]
+    fn a_style_loads_leniently_and_a_patch_validates_it() {
+        let stored = json!({"enabled": true, "mode": "en-zh", "zh_style": "sg_my"});
+        let cfg = TranslationConfig::from_stored(Some(&stored));
+        assert!(cfg.enabled);
+        assert_eq!(cfg.zh_style, ChineseStyle::SgMy);
+        // A style is a preference, not a protocol: an unreadable value falls back and keeps the
+        // plugin on.
+        let typo = TranslationConfig::from_stored(Some(&json!({
+            "enabled": true, "mode": "en-zh", "zh_style": "sg-my"
+        })));
+        assert!(typo.enabled);
+        assert_eq!(typo.zh_style, ChineseStyle::Default);
+        // A panel patch is strict, so the UI cannot persist a style the engine cannot read.
+        assert_eq!(
+            apply_patch(&StoredConfig::default(), &json!({"zh_style": "sg-my"})).unwrap_err(),
+            bad_config()
+        );
+        let patched = apply_patch(&StoredConfig::default(), &json!({"zh_style": "mainland"}))
+            .unwrap()
+            .stored
+            .public;
+        assert_eq!(patched.zh_style, ChineseStyle::Mainland);
+        // The default config carries the field, so the panel always has something to select.
+        let public = serde_json::to_value(TranslationConfig::default()).unwrap();
+        assert_eq!(public["zh_style"], json!("default"));
+    }
+
+    #[test]
+    fn zh_to_zh_needs_the_provider_only_with_a_regional_style() {
+        let mut cfg = TranslationConfig {
+            enabled: true,
+            mode: Mode::ZhZh,
+            ..TranslationConfig::default()
+        };
+        // `default` leaves the text as typed: no request may reach the provider, so no key is
+        // required either.
+        assert!(!cfg.needs_provider());
+        cfg.zh_style = ChineseStyle::Mainland;
+        assert!(cfg.needs_provider());
+        // The same rule applies when `zh-zh` arrives through a routing rule.
+        cfg.zh_style = ChineseStyle::Default;
+        cfg.rule_scope = RuleScope::Account;
+        cfg.rule_fallback = RuleFallback::Off;
+        cfg.account_rules
+            .insert("sg".to_owned(), RuleAction::Translate(Mode::ZhZh));
+        assert!(!cfg.needs_provider());
+        cfg.zh_style = ChineseStyle::SgMy;
+        assert!(cfg.needs_provider());
+    }
+
+    #[test]
+    fn a_custom_prompt_loads_leniently_and_a_patch_validates_it() {
+        let stored = json!({
+            "enabled": true,
+            "mode": "en-zh",
+            "custom_prompt": "  代码注释保持中文。\r\n术语用「接口」。  ",
+        });
+        let cfg = TranslationConfig::from_stored(Some(&stored));
+        assert!(cfg.enabled);
+        assert_eq!(cfg.custom_prompt, "代码注释保持中文。\n术语用「接口」。");
+        // Guidance is a preference: an unreadable value falls back to the built-in prompt and
+        // keeps the plugin on.
+        for bad in [
+            json!({"enabled": true, "mode": "en-zh", "custom_prompt": "⟦x⟧"}),
+            json!({"enabled": true, "mode": "en-zh", "custom_prompt": "a\u{7}b"}),
+            json!({"enabled": true, "mode": "en-zh", "custom_prompt": "长".repeat(MAX_CUSTOM_PROMPT + 1)}),
+            json!({"enabled": true, "mode": "en-zh", "custom_prompt": 7}),
+        ] {
+            let cfg = TranslationConfig::from_stored(Some(&bad));
+            assert!(cfg.enabled);
+            assert!(cfg.custom_prompt.is_empty());
+        }
+        // A patch is strict, so the panel cannot persist guidance the engine cannot use.
+        for bad in [
+            json!({"custom_prompt": "⟦x⟧"}),
+            json!({"custom_prompt": "a\u{7}b"}),
+            json!({"custom_prompt": "长".repeat(MAX_CUSTOM_PROMPT + 1)}),
+            json!({"custom_prompt": 7}),
+        ] {
+            assert_eq!(
+                apply_patch(&StoredConfig::default(), &bad).unwrap_err(),
+                bad_config()
+            );
+        }
+        let longest = json!({"custom_prompt": "长".repeat(MAX_CUSTOM_PROMPT)});
+        assert_eq!(
+            apply_patch(&StoredConfig::default(), &longest)
+                .unwrap()
+                .stored
+                .public
+                .custom_prompt
+                .chars()
+                .count(),
+            MAX_CUSTOM_PROMPT
+        );
+        let previous = StoredConfig {
+            public: TranslationConfig {
+                enabled: true,
+                custom_prompt: "旧的".to_owned(),
+                ..TranslationConfig::default()
+            },
+            secret: None,
+        };
+        let cleared = apply_patch(&previous, &json!({"custom_prompt": "  "}))
+            .unwrap()
+            .stored
+            .public;
+        assert!(cleared.custom_prompt.is_empty());
+        assert!(cleared.enabled);
     }
 }

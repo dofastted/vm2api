@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -26,14 +27,228 @@ static EN_NEGATION: Re = Re::new(
     r"\b(?:not|never|cannot|don['’]t|mustn['’]t|can['’]t)\b",
     "i",
 );
-static ZH_NEGATION: Re = Re::new(r"[不禁勿未没无别否]", "");
+pub(crate) static ZH_NEGATION: Re = Re::new(r"[不禁勿未没无别否]", "");
 pub(crate) static ZH_PROHIBITION: Re = Re::new(r"不要|禁止|不得|不许|勿|不能|不可|不允许", "");
+/// Prohibitions a `zh-zh` rewrite may carry; a superset of [`ZH_PROHIBITION`] with the
+/// wording a mainland or Singapore/Malaysia request actually uses. `别` is handled separately
+/// because it is also an ordinary word (`特别`, `分别`, `别人`).
+const REWRITE_PROHIBITIONS: &[&str] = &[
+    "不要",
+    "禁止",
+    "严禁",
+    "切勿",
+    "请勿",
+    "不得",
+    "不许",
+    "勿",
+    "不能",
+    "不可",
+    "不允许",
+];
 pub(crate) static EN_PROHIBITION: Re = Re::new(
     r"\b(?:not|never|avoid|without|forbid(?:den)?|prohibited|mustn['’]t|don['’]t|cannot|can['’]t|no)\b",
     "i",
 );
 static ARROW_LINE: Re = Re::new(r"\n\s*→", "");
 static DECIMAL: Re = Re::new(r"^[+-]?\d+(?:[.,]\d+)+$", "");
+
+/// Punctuation that ends a clause: a prohibition before it cannot govern what follows.
+const CLAUSE_END: &[char] = &[
+    '，', ',', '。', '.', '；', ';', '：', ':', '！', '!', '？', '?', '\n', '\r',
+];
+/// Conjunctions that start a new predicate, so a prohibition in the previous clause does not
+/// reach across them. Coordinations (`和`、`或`、`并且`) stay inside the clause: a negation
+/// before them normally governs the later verb too.
+const CLAUSE_JOINERS: &[&str] = &["但是", "不过", "然而", "可是", "然后", "接着", "另外", "但"];
+/// Words where `别` means "other" or `特别`, not a prohibition.
+const OTHER_BIE: &[&str] = &[
+    "别人", "别的", "别处", "别国", "别样", "别种", "别家", "别个", "别具", "别名", "别号", "别字",
+    "别称", "别墅", "别扭", "别致",
+];
+/// Characters that form compounds ending in `别` (`特别`, `区别`, …).
+const COMPOUND_BIE_PREV: &[char] = &[
+    '特', '区', '类', '级', '差', '性', '识', '辨', '告', '离', '派', '鉴', '判',
+];
+
+/// Merged byte ranges of the prohibitions in `text`, in order.
+fn prohibition_ranges(text: &str) -> Vec<(usize, usize)> {
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for phrase in REWRITE_PROHIBITIONS {
+        for (start, _) in text.match_indices(phrase) {
+            ranges.push((start, start + phrase.len()));
+        }
+    }
+    for (i, ch) in text.char_indices() {
+        if ch == '别' {
+            let prev = text[..i].chars().next_back();
+            let compound = prev.is_some_and(|prev| COMPOUND_BIE_PREV.contains(&prev));
+            let other = OTHER_BIE.iter().any(|word| text[i..].starts_with(*word));
+            if !compound && !other {
+                ranges.push((i, i + ch.len_utf8()));
+            }
+        }
+    }
+    ranges.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        match merged.last_mut() {
+            // `请勿` also contains `勿`, `切勿` too: one prohibition, not two.
+            Some(last) if start < last.1 => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
+        }
+    }
+    merged
+}
+
+/// Byte ranges of the clauses of `text`, excluding the boundary punctuation and joiners.
+fn clauses(text: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    while i < text.len() {
+        let rest = &text[i..];
+        let ch = rest.chars().next().expect("a char");
+        if CLAUSE_END.contains(&ch) {
+            out.push((start, i));
+            i += ch.len_utf8();
+            start = i;
+            continue;
+        }
+        if let Some(joiner) = CLAUSE_JOINERS.iter().find(|j| rest.starts_with(**j)) {
+            out.push((start, i));
+            i += joiner.len();
+            start = i;
+            continue;
+        }
+        i += ch.len_utf8();
+    }
+    out.push((start, text.len()));
+    out
+}
+
+/// The clauses of a text, each with the end offsets of the prohibitions inside it.
+struct Clauses {
+    starts: Vec<usize>,
+    ends: Vec<usize>,
+    prohibitions: Vec<Vec<usize>>,
+}
+
+impl Clauses {
+    fn new(text: &str) -> Self {
+        let ranges = clauses(text);
+        let starts: Vec<usize> = ranges.iter().map(|&(start, _)| start).collect();
+        let ends: Vec<usize> = ranges.iter().map(|&(_, end)| end).collect();
+        let mut prohibitions = vec![Vec::new(); ranges.len()];
+        let found = prohibition_ranges(text);
+        let mut next = 0;
+        for (i, &(start, end)) in ranges.iter().enumerate() {
+            while next < found.len() && found[next].0 < start {
+                next += 1;
+            }
+            while next < found.len() && found[next].0 < end {
+                if found[next].1 <= end {
+                    prohibitions[i].push(found[next].1);
+                }
+                next += 1;
+            }
+            prohibitions[i].sort_unstable();
+        }
+        Self {
+            starts,
+            ends,
+            prohibitions,
+        }
+    }
+
+    fn any_prohibition(&self) -> bool {
+        self.prohibitions.iter().any(|ends| !ends.is_empty())
+    }
+
+    /// Whether the clause ending at byte `pos` carries a prohibition governing what follows.
+    fn negated_at(&self, pos: usize) -> bool {
+        let Some(idx) = self
+            .starts
+            .partition_point(|&start| start <= pos)
+            .checked_sub(1)
+        else {
+            return false;
+        };
+        if pos >= self.ends[idx] {
+            return false;
+        }
+        self.prohibitions[idx].partition_point(|&end| end <= pos) > 0
+    }
+}
+
+/// For each governed token, whether each occurrence in `text` is governed by a prohibition.
+fn negated_by_token(
+    text: &str,
+    clauses: &Clauses,
+    governed: &HashSet<char>,
+) -> HashMap<char, Vec<bool>> {
+    let mut out: HashMap<char, Vec<bool>> = HashMap::new();
+    for (pos, ch) in text.char_indices() {
+        if governed.contains(&ch) {
+            out.entry(ch).or_default().push(clauses.negated_at(pos));
+        }
+    }
+    out
+}
+
+/// Whether a `zh-zh` rewrite dropped a prohibition.
+///
+/// A rewrite must not turn 「不要删除」 into 「删除」: every source prohibition needs a
+/// counterpart in the output, and the verb one governs (`删`, the first alphanumeric after the
+/// negator) must stay inside a prohibition in the output, at the same relative occurrence. A
+/// rewrite may not add affirmative uses of a governed verb either (`不要删除数据库` →
+/// `不要删除日志，然后删除数据库`). Checking clauses rather than a fixed character window lets
+/// modifiers sit between negator and verb (`不要直接删除` stays prohibited) and stops unrelated
+/// words containing `无` or `别` (`无条件`、`特别`) from counting as a negation. A rewrite that
+/// replaces the verb outright (`不要修改` → `请勿改动`) is accepted when the output still carries
+/// a prohibition; erring toward rejection only sends the original text on.
+fn rewrite_dropped_prohibition(before: &[u16], plain: &[u16]) -> bool {
+    let source = string::lossy(before);
+    let output = string::lossy(plain);
+    if source == output {
+        return false;
+    }
+    let source_prohibitions = prohibition_ranges(&source);
+    let output_prohibitions = prohibition_ranges(&output);
+    // One output prohibition cannot cover two independently prohibited instructions.
+    if output_prohibitions.len() < source_prohibitions.len() {
+        return true;
+    }
+    let mut governed: HashSet<char> = HashSet::new();
+    for &(_, end) in &source_prohibitions {
+        if let Some(token) = source[end..].chars().find(|c| c.is_alphanumeric()) {
+            governed.insert(token);
+        }
+    }
+    let source_clauses = Clauses::new(&source);
+    let output_clauses = Clauses::new(&output);
+    let source_negated = negated_by_token(&source, &source_clauses, &governed);
+    let output_negated = negated_by_token(&output, &output_clauses, &governed);
+    governed.into_iter().any(|token| {
+        let source_seq = source_negated.get(&token).map(Vec::as_slice).unwrap_or(&[]);
+        let output_seq = output_negated.get(&token).map(Vec::as_slice).unwrap_or(&[]);
+        if output_seq.is_empty() {
+            // No occurrence of the governed token: a synonym may have replaced the phrase
+            // (`不要修改` → `请勿改动`). Accept that only when the output still carries a
+            // prohibition; a bare affirmative rewrite has none.
+            return !output_clauses.any_prohibition();
+        }
+        let expected = source_seq.iter().filter(|&&negated| negated).count();
+        let actual = output_seq.iter().filter(|&&negated| negated).count();
+        let source_affirmative = source_seq.len() - expected;
+        let output_affirmative = output_seq.len() - actual;
+        actual < expected
+            || output_affirmative > source_affirmative
+            || source_seq
+                .iter()
+                .zip(output_seq)
+                .any(|(&source_neg, &output_neg)| source_neg && !output_neg)
+    })
+}
 
 fn separator() -> &'static JsString {
     static CELL: OnceLock<JsString> = OnceLock::new();
@@ -425,6 +640,9 @@ pub fn prepare_except(
         let in_source_language = match opts.mode {
             Mode::ZhEn => protect::has_foreign_letter(&prose),
             Mode::EnZh => protect::has_ascii_letter(&prose) && !protect::mostly_chinese(&prose),
+            // A rewrite keeps the language and only changes the regional wording: any Han
+            // character is enough, mixed English identifiers do not disqualify the text.
+            Mode::ZhZh => protect::has_han(&prose),
             Mode::S2t | Mode::T2s => protect::has_han(&prose),
         };
         if !in_source_language {
@@ -532,6 +750,9 @@ impl Prepared {
                 Mode::ZhEn => {
                     protect::has_ascii_letter(&plain) && !protect::has_foreign_letter(&plain)
                 }
+                // The rewrite must stay Chinese, but mixed identifiers and technical terms may
+                // make up half the prose: requiring Han is the check that fits a `zh-zh` pair.
+                Mode::ZhZh => protect::has_han(&plain),
                 Mode::S2t | Mode::T2s => true,
             };
             if !in_target_language {
@@ -540,6 +761,8 @@ impl Prepared {
             let negation_dropped = match self.mode {
                 Mode::EnZh => EN_NEGATION.test(before) && !ZH_NEGATION.test(&plain),
                 Mode::ZhEn => ZH_PROHIBITION.test(before) && !EN_PROHIBITION.test(&plain),
+                // A rewrite must not turn 「不要删除」 into 「删除」.
+                Mode::ZhZh => rewrite_dropped_prohibition(before, &plain),
                 Mode::S2t | Mode::T2s => false,
             };
             if negation_dropped {

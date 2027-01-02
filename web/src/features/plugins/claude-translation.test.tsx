@@ -13,6 +13,8 @@ import { ClaudeTranslationPanel } from './claude-translation'
 const defaults: ClaudeTranslationConfig = {
   enabled: false,
   mode: 'zh-en',
+  zh_style: 'default',
+  custom_prompt: '',
   on_failure: 'forward',
   model: 'deepseek-flash',
   api_base: '',
@@ -66,7 +68,7 @@ function plugin(patch: {
     id: 'claude-translation',
     name: 'Claude 语言转换',
     description: '翻译发往 Claude 槽位的本轮用户输入',
-    version: '1.2.0',
+    version: '1.4.0',
     category: 'translation',
     builtin: true,
     enabled,
@@ -177,6 +179,7 @@ it('sets a direction per Claude account and keeps rules of removed ones', () => 
     plugin({
       enabled: true,
       config: {
+        mode: 's2t',
         rule_scope: 'account',
         rule_fallback: 'off',
         account_rules: { 'vm-tw': 's2t', 'vm-gone': 'off' },
@@ -210,7 +213,7 @@ it('sets a direction per key, masked, with the provider a rule needs', () => {
   expect(html).toContain('翻译时间窗上限')
 })
 
-it('offers four directions and a local test without cloud controls', () => {
+it('offers five directions and a local test without cloud controls', () => {
   const html = render(
     plugin({
       enabled: true,
@@ -220,9 +223,10 @@ it('offers four directions and a local test without cloud controls', () => {
   for (const text of [
     'zh-en',
     'en-zh',
+    'zh-zh',
     's2t',
     't2s',
-    '简繁转换在网关本地完成',
+    '当前方向不调用 DeepSeek',
     '无需密钥',
     '测试翻译',
     '保存翻译设置',
@@ -230,7 +234,7 @@ it('offers four directions and a local test without cloud controls', () => {
     expect(html).toContain(text)
   }
   for (const text of [
-    'API Key',
+    'id="claude-translation-key"',
     '测试连接',
     'DeepSeek 模型',
     'DeepSeek 官方 API',
@@ -304,6 +308,11 @@ it('offers the reply-translation switch only for the bilingual and script modes'
   const enZh = render(plugin({ enabled: true, config: { mode: 'en-zh' } }))
   expect(enZh).not.toContain('回复翻译（双语转录）')
   expect(enZh).not.toContain('只翻译最终答复')
+
+  // A zh-zh rewrite has no English reply to append a Chinese copy to.
+  const zhZh = render(plugin({ enabled: true, config: { mode: 'zh-zh' } }))
+  expect(zhZh).not.toContain('回复翻译（双语转录）')
+  expect(zhZh).not.toContain('只翻译最终答复')
 })
 
 it('按实际账号和 Key 方向显示回复选项，而不是只看全局方向', () => {
@@ -330,4 +339,102 @@ it('按实际账号和 Key 方向显示回复选项，而不是只看全局方�
     })
   )
   expect(key).not.toContain('回复翻译（双语转录）')
+})
+
+it('offers the Chinese style only where a translation ends up in Simplified Chinese', () => {
+  const offers = (config: Partial<ClaudeTranslationConfig>) =>
+    render(plugin({ enabled: true, config })).includes(
+      'id="claude-translation-zh-style"'
+    )
+  const cases: Array<[boolean, Partial<ClaudeTranslationConfig>]> = [
+    // The prompt half of en-zh and the reply half of zh-en are translated into Chinese.
+    [true, { mode: 'en-zh' }],
+    [true, { mode: 'zh-zh' }],
+    [true, { mode: 'zh-zh', zh_style: 'sg_my' }],
+    [true, { mode: 'zh-en', translate_replies: true }],
+    // A rule can bring a direction into use even when the global mode does not.
+    [
+      true,
+      {
+        mode: 'zh-en',
+        rule_scope: 'account',
+        rule_fallback: 'off',
+        account_rules: { a: 'en-zh' },
+      },
+    ],
+    // s2t (reply direction T2s) converts into Simplified Chinese, so the style applies.
+    [true, { mode: 's2t', translate_replies: true, english_fallback: true }],
+    // Without reply translation, zh-en never produces Chinese.
+    [false, { mode: 'zh-en' }],
+    // The English fallback is only reachable through reply translation.
+    [false, { mode: 's2t', english_fallback: true }],
+    // A reply of s2t without the fallback is a plain local conversion.
+    [false, { mode: 's2t', translate_replies: true }],
+    // t2s (reply direction S2t) converts into Taiwan Traditional, whose vocabulary the
+    // converter supplies itself.
+    [false, { mode: 't2s', translate_replies: true, english_fallback: true }],
+    // Rules can take en-zh out of production, but the preview still runs the global
+    // direction, which needs the style selector.
+    [
+      true,
+      {
+        mode: 'en-zh',
+        rule_scope: 'api_key',
+        rule_fallback: 'off',
+        api_key_rules: { k: 't2s' },
+      },
+    ],
+  ]
+  for (const [expected, config] of cases) {
+    expect(offers(config)).toBe(expected)
+  }
+})
+
+it('keeps an unstyled rewrite local and a styled one on the provider', () => {
+  const plain = render(plugin({ enabled: true, config: { mode: 'zh-zh' } }))
+  expect(plain).toContain('id="claude-translation-zh-style"')
+  expect(plain).toContain('未选择地区用语时')
+  expect(plain).not.toContain('DeepSeek 模型')
+  expect(plain).not.toContain('id="claude-translation-custom-prompt"')
+  expect(plain).not.toContain('回复翻译（双语转录）')
+
+  const styled = render(
+    plugin({
+      enabled: true,
+      config: { mode: 'zh-zh', zh_style: 'sg_my', key_source: 'environment' },
+    })
+  )
+  expect(styled).toContain('新加坡 / 马来西亚')
+  expect(styled).toContain('DeepSeek 模型')
+  expect(styled).toContain('id="claude-translation-custom-prompt"')
+  expect(styled).not.toContain('未选择地区用语时')
+  expect(styled).not.toContain('回复翻译（双语转录）')
+
+  // Production routes can bypass zh-zh, but the preview still runs the global direction.
+  const previewOnly = render(
+    plugin({
+      enabled: true,
+      config: {
+        mode: 'zh-zh',
+        rule_scope: 'account',
+        rule_fallback: 'off',
+        account_rules: { a: 's2t' },
+      },
+    })
+  )
+  expect(previewOnly).toContain('id="claude-translation-zh-style"')
+  expect(previewOnly).toContain('未选择地区用语时')
+  expect(previewOnly).not.toContain('id="claude-translation-custom-prompt"')
+})
+
+it('shows the operator prompt and its limit', () => {
+  const html = render(
+    plugin({
+      enabled: true,
+      config: { custom_prompt: '代码注释保持中文。' },
+    })
+  )
+  expect(html).toContain('人工提示词')
+  expect(html).toContain('代码注释保持中文。')
+  expect(html).toContain('9 / 2000')
 })

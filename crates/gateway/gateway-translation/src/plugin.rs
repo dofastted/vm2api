@@ -9,9 +9,9 @@ use crate::engine::{Engine, Secret};
 use crate::error::TranslationError;
 
 pub const PLUGIN_NAME: &str = "Claude 语言转换";
-pub const PLUGIN_VERSION: &str = "1.2.0";
+pub const PLUGIN_VERSION: &str = "1.4.0";
 pub const PLUGIN_CATEGORY: &str = "translation";
-pub const PLUGIN_DESCRIPTION: &str = "翻译发往 Claude 槽位的本轮用户输入（中文→英文、英文→简体，或简繁互转）；历史、代码与字面量原样保留。默认关闭，超时或质量异常时保留原文。";
+pub const PLUGIN_DESCRIPTION: &str = "翻译发往 Claude 槽位的本轮用户输入（中文→英文、英文→简体、简繁互转，或按地区用语改写的文→文）；历史、代码与字面量原样保留。默认关闭，超时或质量异常时保留原文。";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PluginError {
@@ -258,11 +258,19 @@ impl Plugin {
         };
         // Disabling never requires decrypting a locked key; enabling still fails closed.
         let secret = if stored.enabled {
-            let secret = self.resolve(&stored.config)?;
-            if public.needs_provider() && secret.is_none() {
-                return Err(TranslationError::new("translation_key_missing").into());
+            match self.resolve(&stored.config) {
+                Ok(secret) => {
+                    if public.needs_provider() && secret.is_none() {
+                        return Err(TranslationError::new("translation_key_missing").into());
+                    }
+                    secret
+                }
+                // A direction that never calls the provider does not depend on the stored
+                // key. The row keeps its ciphertext (and its unopenable state) for the day
+                // the administrator switches back to a direction that does.
+                Err(_) if !public.needs_provider() => Some(Secret::Locked),
+                Err(error) => return Err(error.into()),
             }
-            secret
         } else {
             None
         };
@@ -537,6 +545,28 @@ mod tests {
             (public["key_source"].clone(), public["key_locked"].clone()),
             (json!("database"), json!(true))
         );
+        // A direction that never calls the provider can be saved even while the stored key
+        // cannot be opened; the ciphertext stays in the row for the switch back.
+        let rewrite = plugin
+            .update(&json!({"mode": "zh-zh", "zh_style": "default"}))
+            .await
+            .unwrap();
+        assert_eq!(field(&rewrite, "enabled"), json!(true));
+        assert!(plugin.engine.enabled());
+        let config = field(&rewrite, "config");
+        assert_eq!(
+            (config["key_source"].clone(), config["key_locked"].clone()),
+            (json!("database"), json!(true))
+        );
+        assert_eq!(
+            plugin
+                .update(&json!({"mode": "en-zh"}))
+                .await
+                .unwrap_err()
+                .code,
+            "translation_key_locked"
+        );
+        // Storing a key needs the database secret.
         let bare = load(Memory::new(None), None).await;
         assert_eq!(
             bare.update(&json!({"api_key": "fixture-secret"}))
