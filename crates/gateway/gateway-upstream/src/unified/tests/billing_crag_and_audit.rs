@@ -3474,12 +3474,20 @@ pub(super) async fn stage3_crag_guest_home_fingerprint_username_and_win32_sse_me
 
 pub(super) struct CaptureBillingAuthStore {
     deltas: std::sync::Mutex<Vec<BillingDelta>>,
+    pause_flush: std::sync::atomic::AtomicBool,
+    flushing: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
+    flushed: tokio::sync::Notify,
 }
 
 impl CaptureBillingAuthStore {
     pub(super) fn new() -> Self {
         Self {
             deltas: std::sync::Mutex::new(Vec::new()),
+            pause_flush: Default::default(),
+            flushing: Default::default(),
+            resume: Default::default(),
+            flushed: Default::default(),
         }
     }
 
@@ -3510,6 +3518,14 @@ impl gateway_store::AuthStore for CaptureBillingAuthStore {
         delta: BillingDelta,
     ) -> Result<(), gateway_store::StoreError> {
         self.deltas.lock().unwrap().push(delta);
+        if self
+            .pause_flush
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            self.flushing.notify_one();
+            self.resume.notified().await;
+            self.flushed.notify_one();
+        }
         Ok(())
     }
 }
@@ -4326,6 +4342,9 @@ pub(super) async fn crag_uds_cancel_billing_non_stream_native_and_decoded_and_pr
                         let (tx, rx) = mpsc::channel::<Bytes>(8);
                         tokio::spawn(async move {
                             for chunk in chunks {
+                                if chunk.is_empty() {
+                                    return;
+                                }
                                 if tx.send(chunk).await.is_err() {
                                     return;
                                 }
@@ -4687,6 +4706,56 @@ pub(super) async fn crag_uds_cancel_billing_non_stream_native_and_decoded_and_pr
         assert!(auth_store.take_deltas().is_empty());
     }
 
+    for eof in [true, false] {
+        for interrupt in [false, true] {
+            let frame = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_part\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[],\"usage\":{\"input_tokens\":1500,\"output_tokens\":1}}}\n\n";
+            let chunk = if eof { frame.trim_end() } else { frame };
+            next_chunks
+                .lock()
+                .unwrap()
+                .push_back(vec![Bytes::from_static(chunk.as_bytes()), Bytes::new()]);
+            let (runner, _, store, sink) = build_runner(SseMode::Realtime);
+            store
+                .pause_flush
+                .store(interrupt, std::sync::atomic::Ordering::SeqCst);
+            let req = make_req(
+                "req-raw-closed",
+                json!({
+                    "model":"claude-sonnet-4-6", "stream":true, "max_tokens":64000,
+                    "messages":[{"role":"user","content":"hi"}]
+                }),
+            );
+            let mut request = Box::pin(CLOSE_RAW_RECEIVER.scope((), runner.execute_unified(req)));
+            tokio::select! {
+                result = &mut request => {
+                    assert!(!interrupt);
+                    assert!(matches!(result, Err(GatewayError::Proto(gateway_proto::ProtoError::DownstreamClosed))));
+                }
+                _ = store.flushing.notified(), if interrupt => {}
+                _ = tokio::time::sleep(Duration::from_secs(2)) => panic!("missing raw cancellation eof={eof}"),
+            }
+            drop(request);
+            store.resume.notify_one();
+            if interrupt {
+                tokio::time::timeout(Duration::from_secs(2), store.flushed.notified())
+                    .await
+                    .expect("cancelled request must finish its original billing write");
+            }
+            let rows = sink.take_usage_rows();
+            let deltas = store.take_deltas();
+            eprintln!(
+                "eof={eof} interrupt={interrupt} rows={} costs={:?}",
+                rows.len(),
+                deltas.iter().map(|d| d.cost_usd).collect::<Vec<_>>()
+            );
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].status, Some(499));
+            assert_eq!(deltas.len(), 1);
+            assert_eq!((deltas[0].tokens_in, deltas[0].tokens_out), (1500, 1));
+            assert!((deltas[0].cost_usd - 0.004515).abs() < 1e-10);
+            assert_eq!(rows[0].actual_cost, Some(deltas[0].cost_usd));
+        }
+    }
     uds_handle.abort();
 }
 
