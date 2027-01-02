@@ -667,10 +667,16 @@ class AgyAndLoginExitClassificationTests(unittest.TestCase):
             login_display.screen(b"leaked ya29.supersecret here", ("ya29.supersecret",), allow_oauth=True)
         self.assertEqual(secret_ctx.exception.status, 409)
 
-        normal_display = self.mod.Display()
-        with self.assertRaises(self.mod.Failure) as oauth_ctx:
-            normal_display.screen(b"> 1. Google OAuth\r\n", (), {}, allow_oauth=False)
-        self.assertEqual(oauth_ctx.exception.code, self.mod.TERMINAL_OAUTH)
+        for menu in (
+            b"> 1. Google OAuth",
+            b"> 1. Continue with Google",
+            b"> 1. Continue with Google account",
+            b"> 1. Sign in with Google",
+        ):
+            normal_display = self.mod.Display()
+            with self.assertRaises(self.mod.Failure) as oauth_ctx:
+                normal_display.screen(menu + b"\r\n", (), {}, allow_oauth=False)
+            self.assertEqual(oauth_ctx.exception.code, self.mod.TERMINAL_OAUTH)
 
         terminal, _slave = self._make_login_with_pty(sandbox_issue=None)
         terminal.flush_input = lambda: None
