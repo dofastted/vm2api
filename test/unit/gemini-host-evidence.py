@@ -58,7 +58,8 @@ def evidence(host, identifier=API):
 
 
 def bound(host, operation, identifier=API, **fields):
-    return host._request(
+    call = host._proxied_request if operation in ("models", "proxy-probe") else host._request
+    return call(
         operation,
         {
             "id": identifier,
