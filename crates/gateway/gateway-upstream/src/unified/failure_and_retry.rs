@@ -254,8 +254,14 @@ impl PendingAttemptFailure {
             _ => return self,
         }
         .into();
-        self.canonical.message =
-            "请求可能已经在上游运行，无法确认已停止，请勿自动重试。".to_owned();
+        let reason = match self.canonical.status {
+            504 if self.canonical.message.contains("idle timeout") => {
+                "上游空闲超时（idle timeout）"
+            }
+            504 => "上游响应超时（deadline exceeded）",
+            _ => "请求可能已经在上游运行",
+        };
+        self.canonical.message = format!("{reason}，无法确认已停止，请勿自动重试。");
         self.with_retry_veto(true)
     }
 
