@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use parking_lot::Mutex;
@@ -11,6 +11,10 @@ use vm2_slot::slot_exec::{SlotExecOpts, slot_exec_cmd};
 use crate::common::{ActionLog, KernelFaults, hard_down, migrating, status_of, vm_id};
 use crate::world::{BoxFut, SchedulerHooks, SlotRecords};
 pub const NODE_SETUP_INTERVAL_MS: i64 = 60_000;
+/// Escalating probe backoff when a slot's remote cluster node is offline/missing: 60s -> 5m -> 15m.
+pub const OFFLINE_BACKOFF_STEPS_MS: [i64; 3] = [60_000, 300_000, 900_000];
+/// Minimum interval between repeated WARN logs for the same unchanged offline reason (6 hours).
+pub const OFFLINE_WARN_REPEAT_MS: i64 = 6 * 3_600_000;
 
 pub const GUARD_SCRIPT: &str = concat!(
     "\nproc=${KIN_GUARD_PROC:-/proc}\nkeep=\nprefer=\nfor d in \"$proc\"/[0-9]*; do\n  pid=${d##*/}\n",
@@ -98,7 +102,26 @@ pub fn is_cli_node_guard_target(vm: &JsObject, routing: &JsValue) -> bool {
     if is_crag_v2_slot(vm, routing) {
         return false;
     }
+    if status_of(vm) == "paused" {
+        return false;
+    }
     !hard_down(vm)
+}
+
+fn is_node_unreachable_error(err: &str) -> bool {
+    err.contains("节点未连接")
+        || err.contains("节点不存在")
+        || err.contains("node_not_connected")
+        || err.contains("node_not_found")
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OfflineBackoffState {
+    reason: String,
+    streak: u32,
+    suppressed_ticks: u64,
+    next_probe_at_ms: i64,
+    last_warn_at_ms: i64,
 }
 
 pub struct CliNodeGuard {
@@ -107,6 +130,7 @@ pub struct CliNodeGuard {
     pub log: Arc<dyn ActionLog>,
     pub now: Arc<dyn Fn() -> i64 + Send + Sync>,
     setup_at: Mutex<HashMap<String, i64>>,
+    offline: Mutex<HashMap<String, OfflineBackoffState>>,
 }
 
 impl CliNodeGuard {
@@ -122,7 +146,90 @@ impl CliNodeGuard {
             log,
             now,
             setup_at: Mutex::new(HashMap::new()),
+            offline: Mutex::new(HashMap::new()),
         })
+    }
+
+    fn should_skip_offline(&self, id: &str, now: i64) -> bool {
+        let mut map = self.offline.lock();
+        if let Some(st) = map.get_mut(id).filter(|st| now < st.next_probe_at_ms) {
+            st.suppressed_ticks = st.suppressed_ticks.saturating_add(1);
+            return true;
+        }
+        false
+    }
+
+    fn record_offline_error(&self, id: &str, err: &str, now: i64) -> (bool, u64, i64) {
+        let mut map = self.offline.lock();
+        let prev = map.get(id).cloned();
+        let streak = prev.as_ref().map_or(1, |p| p.streak.saturating_add(1));
+        let idx = (streak.saturating_sub(1) as usize).min(OFFLINE_BACKOFF_STEPS_MS.len() - 1);
+        let backoff_ms = OFFLINE_BACKOFF_STEPS_MS[idx];
+        let next_probe_at_ms = now.saturating_add(backoff_ms);
+        let should_warn = prev.as_ref().is_none_or(|p| {
+            p.reason != err || now.saturating_sub(p.last_warn_at_ms) >= OFFLINE_WARN_REPEAT_MS
+        });
+        let (suppressed_out, next_state) = if should_warn {
+            let suppressed = prev.as_ref().map_or(0, |p| p.suppressed_ticks);
+            (
+                suppressed,
+                OfflineBackoffState {
+                    reason: err.to_string(),
+                    streak,
+                    suppressed_ticks: 0,
+                    next_probe_at_ms,
+                    last_warn_at_ms: now,
+                },
+            )
+        } else {
+            let p = prev.unwrap();
+            (
+                0,
+                OfflineBackoffState {
+                    reason: p.reason,
+                    streak,
+                    suppressed_ticks: p.suppressed_ticks.saturating_add(1),
+                    next_probe_at_ms,
+                    last_warn_at_ms: p.last_warn_at_ms,
+                },
+            )
+        };
+        map.insert(id.to_string(), next_state);
+        (should_warn, suppressed_out, backoff_ms)
+    }
+
+    fn clear_offline(&self, id: &str) {
+        if let Some(prev) = self.offline.lock().remove(id) {
+            tracing::info!(
+                vm = %id,
+                suppressed_ticks = prev.suppressed_ticks,
+                prev_reason = %prev.reason,
+                "cli-node-guard 节点已恢复连接"
+            );
+        }
+    }
+
+    fn handle_exec_err(&self, id: &str, stage: &str, err: &str) {
+        if is_node_unreachable_error(err) {
+            let now = (self.now)();
+            let (should_warn, suppressed, backoff_ms) = self.record_offline_error(id, err, now);
+            if should_warn {
+                tracing::warn!(
+                    vm = %id,
+                    stage,
+                    backoff_sec = backoff_ms / 1000,
+                    suppressed_ticks = suppressed,
+                    "cli-node-guard {err}"
+                );
+            }
+        } else {
+            self.clear_offline(id);
+            if stage.is_empty() {
+                tracing::warn!(vm = %id, "cli-node-guard {err}");
+            } else {
+                tracing::warn!(vm = %id, "cli-node-guard {stage} {err}");
+            }
+        }
     }
 
     pub async fn tick(&self) {
@@ -134,12 +241,16 @@ impl CliNodeGuard {
             .collect();
         let routing = self.records.routing();
         let list = self.records.list();
+        let live_ids: HashSet<String> = list.iter().map(|vm| vm_id(vm)).collect();
         for vm in list
             .iter()
             .filter(|vm| is_cli_node_guard_target(vm, &routing))
         {
             let id = vm_id(vm);
             if self.shell.native_host(vm) {
+                continue;
+            }
+            if self.should_skip_offline(&id, (self.now)()) {
                 continue;
             }
             let jv = JsValue::Object((**vm).clone());
@@ -158,9 +269,10 @@ impl CliNodeGuard {
             let (cmd, user) = slot_exec_cmd(&jv, &argv, &opts);
             self.log.log(format!("guard_exec {id}"));
             if let Err(e) = self.shell.exec_detached(vm, cmd, user).await {
-                tracing::warn!(vm = %id, "cli-node-guard {e}");
+                self.handle_exec_err(&id, "", &e);
                 continue;
             }
+            self.clear_offline(&id);
             if !is_kvm_runtime(&jv) {
                 if let Some((cmd, user)) = self.shell.baked_kernel_setup(vm) {
                     let now = (self.now)();
@@ -168,7 +280,7 @@ impl CliNodeGuard {
                         >= NODE_SETUP_INTERVAL_MS;
                     if due {
                         if let Err(e) = self.shell.exec_detached(vm, cmd, user).await {
-                            tracing::warn!(vm = %id, "cli-node-guard setup {e}");
+                            self.handle_exec_err(&id, "setup", &e);
                             continue;
                         }
                         self.setup_at.lock().insert(id, (self.now)());
@@ -176,6 +288,8 @@ impl CliNodeGuard {
                 }
             }
         }
+        self.offline.lock().retain(|k, _| live_ids.contains(k));
+        self.setup_at.lock().retain(|k, _| live_ids.contains(k));
     }
 }
 
@@ -727,5 +841,251 @@ impl ZombieGuard {
             }
         }
         rows
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::VecLog;
+    use crate::world::PatchFn;
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    struct FakeRecords {
+        vms: Mutex<Vec<Arc<JsObject>>>,
+        routing: Arc<JsValue>,
+    }
+
+    impl FakeRecords {
+        fn new(vms: Vec<JsObject>) -> Arc<Self> {
+            Arc::new(Self {
+                vms: Mutex::new(vms.into_iter().map(Arc::new).collect()),
+                routing: Arc::new(JsValue::Object(JsObject::new())),
+            })
+        }
+
+        fn set(&self, vms: Vec<JsObject>) {
+            *self.vms.lock() = vms.into_iter().map(Arc::new).collect();
+        }
+    }
+
+    impl SlotRecords for FakeRecords {
+        fn list(&self) -> Arc<Vec<Arc<JsObject>>> {
+            Arc::new(self.vms.lock().clone())
+        }
+        fn get(&self, _id: &str) -> Option<JsObject> {
+            None
+        }
+        fn patch<'a>(&'a self, _id: &'a str, _f: PatchFn) -> BoxFut<'a, Option<JsObject>> {
+            Box::pin(async { None })
+        }
+        fn run_serial<'a>(&'a self, _id: &'a str, _job: BoxFut<'static, ()>) -> BoxFut<'a, bool> {
+            Box::pin(async { false })
+        }
+        fn pending_deletes(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn routing(&self) -> Arc<JsValue> {
+            Arc::clone(&self.routing)
+        }
+    }
+
+    struct FakeShell {
+        responses: Mutex<HashMap<String, Result<(), String>>>,
+        calls: Mutex<Vec<String>>,
+    }
+
+    impl FakeShell {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                responses: Mutex::new(HashMap::new()),
+                calls: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn set_result(&self, vm_id: &str, res: Result<(), String>) {
+            self.responses.lock().insert(vm_id.to_string(), res);
+        }
+
+        fn take_calls(&self) -> Vec<String> {
+            std::mem::take(&mut *self.calls.lock())
+        }
+    }
+
+    impl SlotShell for FakeShell {
+        fn exec_detached<'a>(
+            &'a self,
+            vm: &'a JsObject,
+            _cmd: Vec<String>,
+            _user: String,
+        ) -> BoxFut<'a, Result<(), String>> {
+            let id = vm_id(vm);
+            Box::pin(async move {
+                self.calls.lock().push(id.clone());
+                self.responses.lock().get(&id).cloned().unwrap_or(Ok(()))
+            })
+        }
+
+        fn exec_capture<'a>(
+            &'a self,
+            _vm: &'a JsObject,
+            _cmd: Vec<String>,
+            _user: String,
+            _timeout_ms: u64,
+        ) -> BoxFut<'a, Result<(i64, String), String>> {
+            Box::pin(async { Ok((0, String::new())) })
+        }
+    }
+
+    fn mk_vm(id: &str, status: &str) -> JsObject {
+        let mut obj = JsObject::new();
+        obj.set("id".to_string(), JsValue::String(id.to_string()));
+        obj.set("status".to_string(), JsValue::String(status.to_string()));
+        obj
+    }
+
+    #[test]
+    fn paused_slot_is_skipped_by_cli_node_guard_without_changing_hard_down() {
+        let routing = JsValue::Object(JsObject::new());
+        let paused = mk_vm("vm-paused", "paused");
+        let running = mk_vm("vm-running", "running");
+        let stopped = mk_vm("vm-stopped", "stopped");
+
+        assert!(!is_cli_node_guard_target(&paused, &routing));
+        assert!(is_cli_node_guard_target(&running, &routing));
+        assert!(!is_cli_node_guard_target(&stopped, &routing));
+        // Shared `hard_down` stays untouched for watchdog/reaper compatibility.
+        assert!(!hard_down(&paused));
+        assert!(hard_down(&stopped));
+    }
+
+    #[tokio::test]
+    async fn offline_node_backs_off_and_recovers_immediately_on_reconnect() {
+        let now = Arc::new(AtomicI64::new(1_000_000));
+        let now_fn = {
+            let n = Arc::clone(&now);
+            Arc::new(move || n.load(Ordering::Relaxed))
+        };
+        let records = FakeRecords::new(vec![
+            mk_vm("vm-paused", "paused"),
+            mk_vm("vm-offline", "running"),
+            mk_vm("vm-online", "running"),
+        ]);
+        let shell = FakeShell::new();
+        shell.set_result("vm-offline", Err("节点未连接（backoff）".to_string()));
+        shell.set_result("vm-online", Ok(()));
+        let log = Arc::new(VecLog::default());
+        let guard = CliNodeGuard::new(records.clone(), shell.clone(), log.clone(), now_fn);
+
+        // Tick 1 at t=0: paused skipped, offline + online probed; offline enters 60s backoff.
+        guard.tick().await;
+        assert_eq!(shell.take_calls(), vec!["vm-offline", "vm-online"]);
+
+        // Tick 2 at t+15s: offline skipped during 60s backoff, online still probed every 15s.
+        now.fetch_add(15_000, Ordering::Relaxed);
+        guard.tick().await;
+        assert_eq!(shell.take_calls(), vec!["vm-online"]);
+
+        // Tick 3 at t+60s: offline due again, fails -> escalates to 300s (5m) backoff.
+        now.fetch_add(45_000, Ordering::Relaxed);
+        guard.tick().await;
+        assert_eq!(shell.take_calls(), vec!["vm-offline", "vm-online"]);
+
+        // Tick 4 at t+60s+299s: still skipped under 300s backoff.
+        now.fetch_add(299_000, Ordering::Relaxed);
+        guard.tick().await;
+        assert_eq!(shell.take_calls(), vec!["vm-online"]);
+
+        // Tick 5 at t+60s+300s: due again, fails -> escalates to 900s (15m) cap.
+        now.fetch_add(1_000, Ordering::Relaxed);
+        guard.tick().await;
+        assert_eq!(shell.take_calls(), vec!["vm-offline", "vm-online"]);
+        assert_eq!(
+            guard
+                .offline
+                .lock()
+                .get("vm-offline")
+                .unwrap()
+                .next_probe_at_ms
+                - now.load(Ordering::Relaxed),
+            900_000
+        );
+
+        // Tick 6 at +900s: node reconnects -> offline state cleared, next 15s tick probes normally.
+        shell.set_result("vm-offline", Ok(()));
+        now.fetch_add(900_000, Ordering::Relaxed);
+        guard.tick().await;
+        assert_eq!(shell.take_calls(), vec!["vm-offline", "vm-online"]);
+        assert!(!guard.offline.lock().contains_key("vm-offline"));
+
+        now.fetch_add(15_000, Ordering::Relaxed);
+        guard.tick().await;
+        assert_eq!(shell.take_calls(), vec!["vm-offline", "vm-online"]);
+
+        // Deleted VMs are pruned from internal state.
+        shell.set_result("vm-offline", Err("节点不存在".to_string()));
+        guard.tick().await;
+        assert!(guard.offline.lock().contains_key("vm-offline"));
+        records.set(vec![mk_vm("vm-online", "running")]);
+        guard.tick().await;
+        assert!(!guard.offline.lock().contains_key("vm-offline"));
+    }
+
+    #[test]
+    fn offline_warning_is_edge_triggered_and_repeats_after_six_hours_or_reason_change() {
+        let now = Arc::new(AtomicI64::new(10_000));
+        let records = FakeRecords::new(vec![]);
+        let shell = FakeShell::new();
+        let log = Arc::new(VecLog::default());
+        let guard = CliNodeGuard::new(
+            records,
+            shell,
+            log,
+            Arc::new(move || now.load(Ordering::Relaxed)),
+        );
+
+        // First disconnect warns immediately with 60s backoff.
+        assert_eq!(
+            guard.record_offline_error("vm-1", "节点未连接（backoff）", 10_000),
+            (true, 0, 60_000)
+        );
+        // Same reason within 6h does not re-warn; escalates to 300s.
+        assert_eq!(
+            guard.record_offline_error("vm-1", "节点未连接（backoff）", 70_000),
+            (false, 0, 300_000)
+        );
+        // Reason changes -> warns immediately with suppressed count.
+        assert_eq!(
+            guard.record_offline_error("vm-1", "节点未连接（error）", 370_000),
+            (true, 1, 900_000)
+        );
+        // Same reason after 6h -> warns again.
+        assert_eq!(
+            guard.record_offline_error(
+                "vm-1",
+                "节点未连接（error）",
+                370_000 + OFFLINE_WARN_REPEAT_MS
+            ),
+            (true, 0, 900_000)
+        );
+    }
+
+    #[tokio::test]
+    async fn non_disconnect_exec_errors_keep_normal_cadence() {
+        let now = Arc::new(AtomicI64::new(1_000_000));
+        let now_fn = {
+            let n = Arc::clone(&now);
+            Arc::new(move || n.load(Ordering::Relaxed))
+        };
+        let records = FakeRecords::new(vec![mk_vm("vm-err", "running")]);
+        let shell = FakeShell::new();
+        shell.set_result("vm-err", Err("docker exec exit 137".to_string()));
+        let guard = CliNodeGuard::new(records, shell.clone(), Arc::new(VecLog::default()), now_fn);
+
+        guard.tick().await;
+        assert!(!guard.offline.lock().contains_key("vm-err"));
+        now.fetch_add(15_000, Ordering::Relaxed);
+        guard.tick().await;
+        assert_eq!(shell.take_calls(), vec!["vm-err", "vm-err"]);
     }
 }

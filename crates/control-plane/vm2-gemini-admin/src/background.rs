@@ -20,6 +20,51 @@ pub const PREWARM_EVERY: Duration = Duration::from_secs(30);
 pub const ACCOUNT_CHECK_EVERY: Duration = Duration::from_secs(60);
 pub const USAGE_PROBE_TICK: Duration = Duration::from_secs(1);
 pub const STARTUP_RETRY_DELAYS_MS: [u64; 3] = [5_000, 10_000, 20_000];
+const GEMINI_MISSING_SOCKET_BACKOFF_MS: i64 = 5 * 60_000;
+const GEMINI_MISSING_SOCKET_WARN_REPEAT_MS: i64 = 6 * 3_600_000;
+
+#[derive(Default)]
+struct MissingSocketBackoff {
+    active: bool,
+    next_check_at_ms: i64,
+    last_warn_at_ms: i64,
+    suppressed: u64,
+}
+
+impl MissingSocketBackoff {
+    fn should_skip(&mut self, now_ms: i64) -> bool {
+        if self.active && now_ms < self.next_check_at_ms {
+            self.suppressed = self.suppressed.saturating_add(1);
+            return true;
+        }
+        false
+    }
+
+    fn on_missing_socket(&mut self, now_ms: i64) -> Option<u64> {
+        self.next_check_at_ms = now_ms.saturating_add(GEMINI_MISSING_SOCKET_BACKOFF_MS);
+        let due_warn = !self.active
+            || now_ms.saturating_sub(self.last_warn_at_ms) >= GEMINI_MISSING_SOCKET_WARN_REPEAT_MS;
+        if due_warn {
+            let suppressed = self.suppressed;
+            self.active = true;
+            self.suppressed = 0;
+            self.last_warn_at_ms = now_ms;
+            Some(suppressed)
+        } else {
+            self.suppressed = self.suppressed.saturating_add(1);
+            None
+        }
+    }
+
+    fn on_recovered(&mut self) -> Option<u64> {
+        if !self.active {
+            return None;
+        }
+        let suppressed = self.suppressed;
+        *self = Self::default();
+        Some(suppressed)
+    }
+}
 
 pub const ACTIVATION_JOBS: &[&str] = &["gemini_subscription_maintain"];
 
@@ -953,18 +998,47 @@ pub fn register(
     }
     {
         let bg = bg.clone();
+        let missing_backoff = Arc::new(Mutex::new(MissingSocketBackoff::default()));
         runner.register(
             // Each request has a deadline. A sweep-wide timeout repeatedly drops the tail.
             JobSpec::leader("gemini_model_test", Duration::from_secs(10))
                 .initial_delay(Duration::ZERO),
             move |_ctx: JobCtx| -> JobFuture {
                 let bg = bg.clone();
+                let missing_backoff = Arc::clone(&missing_backoff);
                 Box::pin(async move {
-                    if let Err(error) = bg.check_models().await {
-                        tracing::warn!(
-                            code = error.code(),
-                            "Gemini host inventory unavailable for model tests"
-                        );
+                    let now_ms = bg.panel.now();
+                    if missing_backoff.lock().should_skip(now_ms) {
+                        return Ok(JobOutcome::Done);
+                    }
+                    match bg.check_models().await {
+                        Ok(()) => {
+                            if let Some(suppressed) = missing_backoff.lock().on_recovered() {
+                                tracing::info!(
+                                    suppressed,
+                                    "Gemini host inventory recovered for model tests"
+                                );
+                            }
+                        }
+                        Err(error) if error.code() == "gemini_host_socket_missing" => {
+                            if let Some(suppressed) =
+                                missing_backoff.lock().on_missing_socket(bg.panel.now())
+                            {
+                                tracing::warn!(
+                                    code = error.code(),
+                                    backoff_sec = GEMINI_MISSING_SOCKET_BACKOFF_MS / 1000,
+                                    suppressed,
+                                    "Gemini host inventory unavailable for model tests"
+                                );
+                            }
+                        }
+                        Err(error) => {
+                            missing_backoff.lock().on_recovered();
+                            tracing::warn!(
+                                code = error.code(),
+                                "Gemini host inventory unavailable for model tests"
+                            );
+                        }
                     }
                     Ok(JobOutcome::Done)
                 })
@@ -1393,5 +1467,37 @@ mod quarantine_tests {
             .expect("retest falls back to first visible gemini model without 409 deadlock");
         assert_eq!(run.state, "completed");
         assert_eq!(*tested.lock(), vec!["gemini-2.5-flash".to_owned()]);
+    }
+
+    #[test]
+    fn missing_socket_backoff_throttles_probes_and_warnings_until_recovery() {
+        let mut st = super::MissingSocketBackoff::default();
+        let t0 = 1_800_000_000_000_i64;
+
+        // First missing-socket error warns immediately and starts 5m probe backoff.
+        assert!(!st.should_skip(t0));
+        assert_eq!(st.on_missing_socket(t0), Some(0));
+
+        // Ticks within 5m are skipped without probing or warning.
+        assert!(st.should_skip(t0 + 10_000));
+        assert!(st.should_skip(t0 + super::GEMINI_MISSING_SOCKET_BACKOFF_MS - 1));
+
+        // At +5m, probe runs again; still missing -> suppresses WARN within 6h window.
+        assert!(!st.should_skip(t0 + super::GEMINI_MISSING_SOCKET_BACKOFF_MS));
+        assert_eq!(
+            st.on_missing_socket(t0 + super::GEMINI_MISSING_SOCKET_BACKOFF_MS),
+            None
+        );
+
+        // At +6h, WARN repeats once with total suppressed count.
+        let t6h = t0 + super::GEMINI_MISSING_SOCKET_WARN_REPEAT_MS;
+        assert!(!st.should_skip(t6h));
+        assert_eq!(st.on_missing_socket(t6h), Some(3));
+
+        // Recovery clears backoff and reports suppressed count since last warn.
+        assert!(st.should_skip(t6h + 10_000));
+        assert_eq!(st.on_recovered(), Some(1));
+        assert!(!st.should_skip(t6h + 20_000));
+        assert_eq!(st.on_recovered(), None);
     }
 }
