@@ -149,12 +149,7 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
-pub fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
+pub use vm2_oauth::js::now_ms;
 
 pub fn random_bytes<const N: usize>() -> [u8; N] {
     let mut buf = [0u8; N];
@@ -254,4 +249,17 @@ fn parse_iso_ms_rejects_split_utf8_and_preserves_utc() {
     assert_eq!(parse_iso_ms("1970-01-01T00:0中"), None);
     assert_eq!(parse_iso_ms("1970-01-01T00:01"), Some(60_000));
     assert_eq!(parse_iso_ms("1970-01-01T01:00:00+01:00"), Some(0));
+}
+
+#[test]
+fn now_ms_reports_unix_milliseconds_or_zero_before_epoch() {
+    let clock: fn() -> i64 = crate::jscompat_local::now_ms;
+    let unix_ms = || {
+        let d = std::time::UNIX_EPOCH.elapsed().unwrap_or_default();
+        d.as_secs() as i64 * 1000 + i64::from(d.subsec_millis())
+    };
+    let before = unix_ms();
+    let value = clock();
+    let after = unix_ms();
+    assert!((before.min(after)..=before.max(after)).contains(&value));
 }
