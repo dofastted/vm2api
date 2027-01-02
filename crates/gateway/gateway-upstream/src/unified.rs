@@ -6143,6 +6143,12 @@ impl FailoverRunner {
                             cc_identity,
                         },
                     ) {
+                        #[cfg(test)]
+                        let mut body_rx = body_rx;
+                        #[cfg(test)]
+                        if CLOSE_RAW_RECEIVER.try_with(|_| ()).is_ok() {
+                            body_rx.close();
+                        }
                         let mut processor_opt = Some(processor);
                         let mut telemetry = RawAttemptTelemetry::default();
 
@@ -6210,8 +6216,10 @@ impl FailoverRunner {
                                                         "client_disconnected".into(),
                                                     ));
                                                 }
+                                                cancel_state.mark_finalized();
                                                 self.record_pre_commit_raw_sse_client_cancel(
                                                     PreCommitRawSseCancelCtx {
+                                                        inflight_token,
                                                         auth_store: cancel_state
                                                             .billing_store(self.auth_store()),
                                                         ctx: &ctx,
@@ -6356,8 +6364,10 @@ impl FailoverRunner {
                                         let _ = guard
                                             .release_aborted(Some("client_disconnected".into()));
                                     }
+                                    cancel_state.mark_finalized();
                                     self.record_pre_commit_raw_sse_client_cancel(
                                         PreCommitRawSseCancelCtx {
+                                            inflight_token,
                                             auth_store: cancel_state
                                                 .billing_store(self.auth_store()),
                                             ctx: &ctx,
@@ -7775,6 +7785,9 @@ impl FailoverRunner {
         Ok(UnifiedExecutionOutcome::Immediate(resp))
     }
 }
+
+#[cfg(test)]
+tokio::task_local! { static CLOSE_RAW_RECEIVER: (); }
 
 #[cfg(test)]
 mod tests;
