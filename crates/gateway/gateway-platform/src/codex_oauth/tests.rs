@@ -4427,8 +4427,6 @@ fn codex_output_items_replay_unusual_but_valid_shapes() {
             "status": "incomplete", "name": "exec", "input": ""}),
         json!({"type": "message", "id": "msg_cut", "role": "assistant", "status": "incomplete",
             "content": [{"type": "output_text", "text": "cut", "annotations": []}]}),
-        json!({"type": "reasoning", "id": "rs_open", "summary": [
-            {"type": "summary_text", "text": "Plan"}, {"type": "summary_text", "text": "Check"}]}),
         json!({"type": "reasoning", "id": "rs_blank", "encrypted_content": "gAAAAA-blank-part",
             "summary": [{"type": "summary_text", "text": "Plan"}, {"type": "summary_text", "text": ""}]}),
     ];
@@ -4462,8 +4460,11 @@ fn codex_raw_reasoning_text_never_returns_as_reasoning_content() {
         );
         for ctx in [codex_slot("acct-raw"), switched.clone()] {
             let sent = codex_next_turn_input(&history, &ctx);
-            let sent = sent.iter().find(|i| i["id"] == "rs_raw").unwrap();
-            assert!(sent.get("content").is_none(), "{sent}");
+            let sent = sent.iter().find(|i| i["id"] == "rs_raw");
+            // Without ciphertext the upstream cannot resolve the id, so the item stays out.
+            let readable = item.get("encrypted_content").is_some() && !ctx.slot_switched;
+            assert_eq!(sent.is_some(), readable);
+            assert!(sent.is_none_or(|i| i.get("content").is_none()), "{sent:?}");
         }
     }
 }
@@ -5456,6 +5457,88 @@ fn codex_decoder_records_nested_encrypted_content_parts_owner() {
     let other = codex_slot("acct-nested-b");
     let err = codex_next_turn(&history, &other).unwrap_err().to_string();
     assert!(err.contains("start a new conversation"), "{err}");
+}
+
+/// `store=false` leaves an `id` without `encrypted_content` unresolvable: the upstream answers 404
+/// on every account. Both outbound paths must drop such items and nothing else.
+#[test]
+fn replayed_reasoning_without_ciphertext_is_dropped_on_native_and_rebuilt_paths() {
+    use gateway_proto::wire::InboundParser as _;
+    use gateway_proto::wire::openai_responses::OpenAiResponsesWireParser;
+
+    let summary = json!([{"type": "summary_text", "text": "plan"}]);
+    let raw = json!({
+        "model": "gpt-6.3-astra",
+        "input": [
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+            {"type": "reasoning", "id": "rs_gw_0", "summary": summary},
+            {"type": "reasoning", "id": "rs_resp_gw-1_0", "summary": [], "encrypted_content": " "},
+            {"type": "reasoning", "id": "rs_kept", "summary": summary, "encrypted_content": "gAAA_kept"},
+            {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "ping", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "call_1", "output": "pong"},
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "go on"}]}
+        ],
+        "tools": [{"type": "function", "name": "ping", "parameters": {"type": "object"}}]
+    });
+    let req = OpenAiResponsesWireParser
+        .parse_normalized(&serde_json::to_vec(&raw).unwrap(), &HeaderMap::new())
+        .unwrap();
+    let draft = AttemptDraft::from_shared(Arc::new(req));
+    let ctx = SlotContext::new(TargetChannel::CodexOAuth, "vm-reasoning");
+
+    for raw_inbound_body in [Some(raw.clone()), None] {
+        let path = if raw_inbound_body.is_some() {
+            "native"
+        } else {
+            "rebuilt"
+        };
+        let out = CodexOAuthBuilder::new()
+            .with_envelope_config(CodexKernelEnvelopeConfig {
+                raw_inbound_body,
+                ..CodexKernelEnvelopeConfig::default()
+            })
+            .fill(&draft, &ctx)
+            .unwrap();
+        let env = out.transport_envelope.unwrap();
+        assert_eq!(env["body"]["store"], json!(false), "{path}");
+        let input = env["body"]["input"].as_array().unwrap();
+        let of = |kind: &str| -> Vec<&Value> {
+            input.iter().filter(|item| item["type"] == kind).collect()
+        };
+        let reasoning = of("reasoning");
+        assert_eq!(reasoning.len(), 1, "{path}: {input:?}");
+        assert_eq!(reasoning[0]["encrypted_content"], "gAAA_kept", "{path}");
+        assert_eq!(of("function_call").len(), 1, "{path}");
+        assert_eq!(of("function_call_output").len(), 1, "{path}");
+        assert_eq!(
+            input.iter().filter(|item| item["role"] == "user").count(),
+            2,
+            "{path}"
+        );
+    }
+
+    // An item the client sent without an id was never looked up, so it is left alone.
+    for (item, unresolvable) in [
+        (json!({"type": "reasoning", "summary": summary}), false),
+        (
+            json!({"type": "reasoning", "id": "", "summary": summary}),
+            false,
+        ),
+        (
+            json!({"type": "message", "id": "msg_1", "role": "assistant"}),
+            false,
+        ),
+        (
+            json!({"type": "reasoning", "id": "rs_a", "encrypted_content": null}),
+            true,
+        ),
+    ] {
+        assert_eq!(
+            is_unresolvable_reasoning_item(item.as_object().unwrap()),
+            unresolvable,
+            "{item}"
+        );
+    }
 }
 
 #[test]
