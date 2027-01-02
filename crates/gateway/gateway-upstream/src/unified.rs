@@ -136,7 +136,7 @@ use crate::debug_log::{
     DebugOutboundCapture, DebugRecordInput, DebugResponseCapture, ResolvedRequestLog,
     build_request_debug_row, resolve_request_log,
 };
-use crate::error::{GatewayError, UpstreamStreamError};
+use crate::error::{GatewayError, SubmissionState, UpstreamStreamError};
 use crate::failover::{
     CodexAccessRefreshOutcome, FailoverConfig, FailoverRunner, GatewayStreamResponse,
     acquired_with_session_pin, build_session_home_slot_busy_payload, emit_sideband_observability,
@@ -2679,6 +2679,7 @@ impl FailoverRunner {
                 let mut gemini_turn_meta =
                     crate::craggemini_client::GeminiTurnDispatchMeta::default();
                 let mut google_submission = GoogleAiPlanSubmission::default();
+                let mut submission = SubmissionState::default();
                 let dispatched = match tokio::time::timeout_at(
                     tokio::time::Instant::from_std(deadline),
                     Box::pin(self.dispatch_built_attempt_with_sub_key(
@@ -2686,6 +2687,7 @@ impl FailoverRunner {
                         &mut codex_http_fallback,
                         &mut gemini_turn_meta,
                         &mut google_submission,
+                        &mut submission,
                         &ctx,
                         &parsed_inbound,
                         &draft,
@@ -2723,6 +2725,46 @@ impl FailoverRunner {
                 if let Some((guard, _)) = &mut active_lease {
                     guard.codex_turn = None;
                 }
+                let stop_uncertain = |pending: PendingAttemptFailure| {
+                    if !submission.in_flight() {
+                        return pending;
+                    }
+                    if submission == SubmissionState::CragSubmitted
+                        && let Some(vm) = vm_rec.clone()
+                    {
+                        self.crag_client()
+                            .cancel_uncertain(vm, ctx.request_id.clone());
+                    }
+                    pending.with_uncertain_submission(target_channel)
+                };
+                let guard_stream_failure = |pending: PendingAttemptFailure| {
+                    if matches!(
+                        pending.error_class,
+                        ErrorClass::RateLimit429
+                            | ErrorClass::QuotaExhausted
+                            | ErrorClass::Overloaded529
+                            | ErrorClass::KernelBusy
+                            | ErrorClass::AuthError
+                            | ErrorClass::PermanentBan
+                    ) {
+                        return pending;
+                    }
+                    if matches!(
+                        pending.canonical.code.as_str(),
+                        "upstream_timeout"
+                            | "upstream_precommit_disconnect"
+                            | "upstream_truncated"
+                            | "upstream_truncated_empty"
+                            | "upstream_empty_stream"
+                            | "upstream_stream_error"
+                            | "upstream_decode_error"
+                            | "truncated_response"
+                            | UPSTREAM_EMPTY_REPLY
+                    ) {
+                        return stop_uncertain(pending);
+                    }
+                    pending
+                };
                 let (up_status, up_headers, mut up_stream, mut decoder, attempt_meta) =
                     match dispatched {
                         Ok(tuple) => tuple,
@@ -3271,6 +3313,7 @@ impl FailoverRunner {
                                 continue;
                             }
                             if before_deadline
+                                && !submission.in_flight()
                                 && matches!(target_channel, TargetChannel::ApiDirect(_))
                             {
                                 if let (Some(ep), Some(kid)) = (
@@ -3348,7 +3391,7 @@ impl FailoverRunner {
                             let pending = if codex_cancel_unconfirmed {
                                 pending.with_unconfirmed_codex_cancel()
                             } else {
-                                pending
+                                stop_uncertain(pending)
                             };
                             let attempt_log =
                                 make_attempt_log(&diagnostics, None, None, "transport", None);
@@ -5391,6 +5434,7 @@ impl FailoverRunner {
                                     parse_retry_after_sec(&up_headers, self.engine().now_ms()),
                                 )
                                 .with_retry_veto(retry_veto);
+                                let pending = guard_stream_failure(pending);
                                 push_pre_commit_auth_dead_telemetry_with_hook(
                                     self.engine(),
                                     &node.node_key,
@@ -5955,6 +5999,7 @@ impl FailoverRunner {
                             if codex_cancel_unconfirmed {
                                 pending = pending.with_unconfirmed_codex_cancel();
                             }
+                            let pending = guard_stream_failure(pending);
                             push_pre_commit_auth_dead_telemetry_with_hook(
                                 self.engine(),
                                 &node.node_key,
@@ -6272,18 +6317,26 @@ impl FailoverRunner {
                                     if let Some(sse_err) = outcome.pre_commit_error.take() {
                                         pre_commit_sse_err = Some(sse_err);
                                     } else if outcome.error_class.is_some()
+                                        || (submission.in_flight()
+                                            && !outcome.committed
+                                            && !outcome.terminal_verified)
                                         || (delivery_mode == SseMode::Verified
                                             && !outcome.terminal_verified)
                                     {
+                                        telemetry.finish(&mut diagnostics);
                                         let ec =
                                             outcome.error_class.unwrap_or(ErrorClass::Server5xx);
                                         pre_commit_sse_err = Some(PreCommitSseError {
                                             error_class: ec,
                                             retryable: false,
-                                            retry_veto: false,
-                                            error_type: CompactString::const_new(
-                                                "upstream_stream_error",
-                                            ),
+                                            retry_veto: submission.in_flight()
+                                                && self.config().native_handoff_v1
+                                                && diagnostics.handoff_retry_veto != Some(false),
+                                            error_type: CompactString::const_new(if outcome.error_class.is_some() {
+                                                "upstream_stream_error"
+                                            } else {
+                                                "upstream_empty_stream"
+                                            }),
                                             message: "Upstream stream failed before first substantive event".to_owned(),
                                             status: match ec {
                                                 ErrorClass::RateLimit429
@@ -6374,6 +6427,7 @@ impl FailoverRunner {
                                             .as_ref(),
                                         parse_retry_after_sec(&up_headers, self.engine().now_ms()),
                                     );
+                            let pending = guard_stream_failure(pending);
                             if !retry_veto
                                 && let Ok(st) = StatusCode::from_u16(pending.canonical.status)
                                 && should_repair_thinking_signature(
@@ -6518,6 +6572,7 @@ impl FailoverRunner {
                                 auth_dead: false,
                                 auth_dead_reason: None,
                             };
+                            let pending = stop_uncertain(pending);
                             let attempt_log = make_attempt_log(
                                 &diagnostics,
                                 Some(up_status.as_u16() as i32),
@@ -7200,6 +7255,7 @@ impl FailoverRunner {
                             if codex_cancel_unconfirmed {
                                 pending = pending.with_unconfirmed_codex_cancel();
                             }
+                            let pending = guard_stream_failure(pending);
                             push_pre_commit_auth_dead_telemetry_with_hook(
                                 self.engine(),
                                 &node.node_key,

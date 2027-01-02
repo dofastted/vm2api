@@ -102,6 +102,9 @@ pub(super) fn ws_rendered_error_frame(
     response: &gateway_proto::wire::RenderedClientResponse,
 ) -> serde_json::Value {
     let mut frame = ws_http_error_to_frame(response.status.as_u16(), &response.body);
+    if super::unified_http::retry_veto(&response.headers) {
+        frame["headers"]["x-should-retry"] = json!("false");
+    }
     let values = response.headers.get_all(http::header::RETRY_AFTER);
     let mut values = values.iter();
     if let (Some(raw), None) = (values.next(), values.next()) {

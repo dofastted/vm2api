@@ -3932,11 +3932,7 @@ async fn claude_retry_veto_before_first_sse_frame() {
         server.abort();
         assert!(server.await.unwrap_err().is_cancelled(), "veto={veto}");
         assert!(status >= 400);
-        assert_eq!(
-            hits.load(Ordering::SeqCst),
-            if veto == "none" { 2 } else { 1 },
-            "veto={veto}"
-        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "veto={veto}");
     }
 }
 
@@ -3947,6 +3943,7 @@ async fn claude_error_dispatches(
     http_status: u16,
     body: Bytes,
     header_veto: bool,
+    native_handoff_v1: bool,
 ) -> (usize, usize, String) {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let hits = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
@@ -3972,13 +3969,14 @@ async fn claude_error_dispatches(
     };
     let (a, primary) = slot(0).await;
     let (b, backup) = slot(1).await;
-    let (runner, _) = claude_slot_pair(
+    let (runner, _) = claude_slot_pair_with_handoff(
         a,
         b,
         json!({
             "failover":{"max_account_switches":1, "signature_repair":true},
             "compatibility":{"preserve_thinking_signatures":true}
         }),
+        native_handoff_v1,
     );
     let outcome = runner
         .execute_unified(UnifiedRequestContext {
@@ -4009,6 +4007,12 @@ async fn claude_error_dispatches(
         }
         UnifiedExecutionOutcome::Immediate(response) => {
             assert!(response.status.is_client_error() || response.status.is_server_error());
+            if native_handoff_v1 {
+                assert!(
+                    !String::from_utf8_lossy(&response.body)
+                        .contains("claude_submission_uncertain")
+                );
+            }
             if http_status == 409 {
                 assert_eq!(response.status, StatusCode::CONFLICT);
             }
@@ -4111,6 +4115,7 @@ async fn claude_retry_veto_counts_dispatches() {
                         http_status,
                         Bytes::from(body),
                         veto == "header",
+                        false,
                     )
                     .await;
                     let counts = (first, backup);
@@ -4137,10 +4142,117 @@ async fn claude_retry_veto_counts_dispatches() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+#[tokio::test]
+async fn claude_explicit_stream_rejections_respect_retry_veto() {
+    let request = json!({"model":"claude-sonnet-4-6", "max_tokens":128000, "stream":true,
+        "messages":[{"role":"user", "content":"hello"}]});
+    for (kind, status) in [("rate_limit_error", 429), ("overloaded_error", 529)] {
+        for (native, veto) in [(false, false), (true, false), (true, true)] {
+            let mut error = json!({"type":kind, "message":"busy"});
+            if veto {
+                error["details"] = json!({"retryable":false});
+            }
+            let event = if native {
+                json!({"type":"kin_provider_result", "schema_version":1,
+                    "usage_complete":false, "error":error})
+            } else {
+                json!({"type":"error", "error":{"type":"upstream_stream_error",
+                    "status":status, "message":"busy"}})
+            };
+            let frame = format!(
+                "event: {}\ndata: {event}\n\n",
+                event["type"].as_str().unwrap()
+            );
+            let (first, backup, _) = claude_error_dispatches(
+                &InboundEndpointKind::AnthropicMessages,
+                "/v1/messages",
+                Bytes::from(request.to_string()),
+                200,
+                Bytes::from(frame),
+                false,
+                native,
+            )
+            .await;
+            assert_eq!((first, backup), (1, usize::from(!veto)), "{event}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn claude_unwritten_pooled_request_switches_slots() {
+    use super::thinking_signature_repair::exec_anthropic_json_or_sse;
+    use http_body_util::Full;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let seen = hits.clone();
+    let (backup, standby) = spawn_qa_mock_server(move |_| {
+        seen.fetch_add(1, Ordering::SeqCst);
+        async {
+            let error = json!({"type":"invalid_request_error", "message":"backup"});
+            let body = json!({"type":"error", "error":error}).to_string();
+            http::Response::builder()
+                .status(400)
+                .body(Full::new(Bytes::from(body)))
+                .unwrap()
+        }
+    })
+    .await;
+    let path = std::path::Path::new("/virtual/stale.sock");
+    let (runner, _) = claude_slot_pair(
+        format!("unix:{}", path.display()),
+        backup,
+        json!({"failover":{"max_account_switches":1}}),
+    );
+    let execute = exec_anthropic_json_or_sse(
+        &runner,
+        "req-switch",
+        json!({
+            "model":"claude-sonnet-4-6","max_tokens":128000,"stream":true,
+            "messages":[{"role":"user","content":"hello"}]
+        }),
+    );
+    let (io, mut peer) = tokio::net::UnixStream::pair().unwrap();
+    peer.shutdown().await.unwrap();
+    io.readable().await.unwrap();
+    let (sender, conn) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(io))
+        .await
+        .unwrap();
+    assert!(sender.is_ready());
+    let client = runner.crag_client();
+    client.pool_test_sender(path.into(), sender);
+    let drive = async {
+        while client.pooled_idle_connections(path) > 0 {
+            tokio::task::yield_now().await;
+        }
+        let _ = conn.await;
+        assert_eq!(peer.read_to_end(&mut Vec::new()).await.unwrap(), 0);
+    };
+    let (status, body) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(execute, drive).0
+    })
+    .await
+    .unwrap();
+    standby.abort();
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert_eq!(status, 400);
+    assert!(!body.contains("claude_submission_uncertain"));
+}
+
 fn claude_slot_pair(
     a_url: String,
     b_url: String,
     routing: Value,
+) -> (FailoverRunner, Arc<scheduler_core::ManualClock>) {
+    claude_slot_pair_with_handoff(a_url, b_url, routing, false)
+}
+
+fn claude_slot_pair_with_handoff(
+    a_url: String,
+    b_url: String,
+    routing: Value,
+    native_handoff_v1: bool,
 ) -> (FailoverRunner, Arc<scheduler_core::ManualClock>) {
     use scheduler_core::{EngineOptions, ManualClock, SchedulerEngine};
     use scheduler_proto::{
@@ -4267,15 +4379,21 @@ fn claude_slot_pair(
                 account_id: Some(CompactString::from(format!(
                     "11111111-1111-4111-8111-00000000000{n}"
                 ))),
-                dataplane: CompactString::const_new("http_mock"),
-                proxy_url: Some(url.clone()),
+                dataplane: if url.starts_with("unix:") {
+                    "crag"
+                } else {
+                    "http_mock"
+                }
+                .into(),
+                kernel_socket: url.strip_prefix("unix:").map(Into::into),
+                proxy_url: (!url.starts_with("unix:")).then(|| url.clone()),
                 persona_preset: Some("official_full".to_owned()),
                 ..Default::default()
             })
             .collect(),
         routing,
     ));
-    let runner = FailoverRunner::new(
+    let runner = FailoverRunner::with_config(
         Arc::clone(&engine),
         Arc::new(QaTestAuthStore),
         fleet.clone(),
@@ -4289,6 +4407,10 @@ fn claude_slot_pair(
         Arc::new(crate::api_direct::ApiDirectClient::new(
             Duration::from_secs(5),
         )),
+        FailoverConfig {
+            native_handoff_v1,
+            ..Default::default()
+        },
     );
     (runner, clock)
 }

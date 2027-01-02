@@ -1,7 +1,7 @@
 use crate::cluster_direct::{
     ClusterDirectDialer, DirectSlotDialOutcome, GATE_DIAL_TIMEOUT_MS, GateDialError, GateSocketKind,
 };
-use crate::error::{GatewayError, UpstreamStreamError, UpstreamTransportKind};
+use crate::error::{GatewayError, SubmissionState, UpstreamStreamError, UpstreamTransportKind};
 use bytes::Bytes;
 use compact_str::CompactString;
 use dashmap::DashMap;
@@ -1056,6 +1056,14 @@ impl CragUdsClient {
         self.pool.get(socket_path).map(|q| q.len()).unwrap_or(0)
     }
 
+    #[cfg(test)]
+    pub(crate) fn pool_test_sender(&self, path: PathBuf, sender: http1::SendRequest<Full<Bytes>>) {
+        self.pool.entry(path).or_default().push_back(PooledUdsConn {
+            sender,
+            last_used: Instant::now(),
+        });
+    }
+
     pub fn resolve_socket_path(&self, vm: &VmRuntimeRecord) -> PathBuf {
         if let Some(sock) = &vm.kernel_socket {
             return sock.clone();
@@ -1284,6 +1292,24 @@ impl CragUdsClient {
         prompt_spec: Option<&CragPromptSpec>,
         body_caps: Option<CragBodyCaps>,
     ) -> Result<CragStreamResponse, GatewayError> {
+        self.dispatch_messages_tracked(
+            vm,
+            req,
+            prompt_spec,
+            body_caps,
+            &mut SubmissionState::default(),
+        )
+        .await
+    }
+
+    pub(crate) async fn dispatch_messages_tracked(
+        &self,
+        vm: &VmRuntimeRecord,
+        req: &CragDispatchRequest,
+        prompt_spec: Option<&CragPromptSpec>,
+        body_caps: Option<CragBodyCaps>,
+        submission: &mut SubmissionState,
+    ) -> Result<CragStreamResponse, GatewayError> {
         let now_sec = req.now_sec.unwrap_or_else(current_unix_sec);
         // Fail-closed CRAG license gate BEFORE any socket connect or token read.
         self.verify_license(vm, now_sec)?;
@@ -1370,37 +1396,36 @@ impl CragUdsClient {
             self.config.stream_idle_timeout
         };
 
-        let send_fut = sender.send_request(http_req);
+        *submission = SubmissionState::CragSubmitted;
+        let send_fut = sender.try_send_request(http_req);
         let resp = if first_byte_timeout.is_zero() {
-            send_fut.await.map_err(|err| {
-                UpstreamStreamError::new(
-                    UpstreamTransportKind::StreamReset,
-                    format!("crag uds send_request failed: {err}"),
-                )
-            })?
+            send_fut.await
         } else {
-            match tokio::time::timeout(first_byte_timeout, send_fut).await {
-                Ok(Ok(r)) => r,
-                Ok(Err(err)) => {
-                    return Err(UpstreamStreamError::new(
-                        UpstreamTransportKind::StreamReset,
-                        format!("crag uds send_request failed: {err}"),
-                    )
-                    .into());
-                }
-                Err(_) => {
-                    return Err(UpstreamStreamError::new(
+            tokio::time::timeout(first_byte_timeout, send_fut)
+                .await
+                .map_err(|_| {
+                    UpstreamStreamError::new(
                         UpstreamTransportKind::Timeout,
                         format!(
                             "crag uds first-byte timeout after {}ms",
                             first_byte_timeout.as_millis()
                         ),
                     )
-                    .into());
-                }
+                })?
+        }
+        .map_err(|err| {
+            if err.message().is_some() {
+                *submission = SubmissionState::NotSent;
             }
-        };
+            UpstreamStreamError::new(
+                UpstreamTransportKind::StreamReset,
+                format!("crag uds send_request failed: {}", err.error()),
+            )
+        })?;
 
+        if !resp.status().is_success() {
+            *submission = SubmissionState::Rejected;
+        }
         let (parts, incoming) = resp.into_parts();
         let body = CragBodyStream {
             incoming,
@@ -1423,6 +1448,28 @@ impl CragUdsClient {
             body,
             socket_path,
         })
+    }
+
+    pub(crate) fn cancel_uncertain(
+        self: &Arc<Self>,
+        vm: Arc<VmRuntimeRecord>,
+        request_id: CompactString,
+    ) {
+        static CANCELS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(64);
+        let Ok(permit) = CANCELS.try_acquire() else {
+            tracing::warn!("CRAG cancellation capacity exhausted");
+            return;
+        };
+        let client = self.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let result = client
+                .cancel_request_with_reason(&vm, &request_id, None, Some("submission_uncertain"))
+                .await;
+            if !matches!(result, Ok(status) if status.is_success()) {
+                tracing::warn!("CRAG cancellation after interrupted request was not acknowledged");
+            }
+        });
     }
 
     pub async fn cancel_request(

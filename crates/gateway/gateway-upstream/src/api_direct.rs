@@ -1,4 +1,4 @@
-use crate::error::{GatewayError, UpstreamStreamError, UpstreamTransportKind};
+use crate::error::{GatewayError, SubmissionState, UpstreamStreamError, UpstreamTransportKind};
 use bytes::Bytes;
 use compact_str::CompactString;
 use dashmap::DashMap;
@@ -581,6 +581,29 @@ impl ApiDirectClient {
         first_byte_timeout: Duration,
         stream_idle_timeout: Duration,
     ) -> Result<ApiDirectResponse, UpstreamStreamError> {
+        self.dispatch_siwc_http_tracked(
+            proxy_url,
+            access_token,
+            upstream_model,
+            body_bytes,
+            first_byte_timeout,
+            stream_idle_timeout,
+            &mut SubmissionState::default(),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn dispatch_siwc_http_tracked(
+        &self,
+        proxy_url: &str,
+        access_token: &str,
+        upstream_model: String,
+        body_bytes: Bytes,
+        first_byte_timeout: Duration,
+        stream_idle_timeout: Duration,
+        submission: &mut SubmissionState,
+    ) -> Result<ApiDirectResponse, UpstreamStreamError> {
         #[cfg(test)]
         let endpoint = self
             .siwc_endpoint_override
@@ -598,6 +621,7 @@ impl ApiDirectClient {
             body_bytes,
             first_byte_timeout,
             stream_idle_timeout,
+            submission,
         )
         .await
     }
@@ -612,6 +636,7 @@ impl ApiDirectClient {
         body_bytes: Bytes,
         first_byte_timeout: Duration,
         stream_idle_timeout: Duration,
+        submission: &mut SubmissionState,
     ) -> Result<ApiDirectResponse, UpstreamStreamError> {
         let proxy_url = proxy_url.trim();
         if proxy_url.is_empty() || access_token.trim().is_empty() {
@@ -641,9 +666,10 @@ impl ApiDirectClient {
             http::header::ACCEPT,
             HeaderValue::from_static("text/event-stream, application/json"),
         );
-        let send_fut = send_direct(
+        let send_fut = send_tracked(
             client.post(endpoint_url).headers(headers).body(body_bytes),
             false,
+            submission,
         );
         let resp = if first_byte_timeout.is_zero() {
             send_fut.await.map_err(|e| classify_reqwest_error(&e))?
@@ -725,6 +751,35 @@ impl ApiDirectClient {
         first_byte_timeout: Duration,
         stream_idle_timeout: Duration,
         selected: &SelectedSubKey,
+    ) -> Result<ApiDirectResponse, UpstreamStreamError> {
+        self.dispatch_selected_http_tracked(
+            endpoint,
+            endpoint_path,
+            upstream_model,
+            body_bytes,
+            builder_headers,
+            tls_mode,
+            first_byte_timeout,
+            stream_idle_timeout,
+            selected,
+            &mut SubmissionState::default(),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn dispatch_selected_http_tracked(
+        &self,
+        endpoint: &ApiEndpointRecord,
+        endpoint_path: &str,
+        upstream_model: String,
+        body_bytes: Bytes,
+        builder_headers: HeaderMap,
+        tls_mode: UpstreamTlsMode,
+        first_byte_timeout: Duration,
+        stream_idle_timeout: Duration,
+        selected: &SelectedSubKey,
+        submission: &mut SubmissionState,
     ) -> Result<ApiDirectResponse, UpstreamStreamError> {
         let effective_ep = resolve_effective_endpoint_for_sub_key(endpoint, selected);
         let partition = credential_partition_key(endpoint, selected);
@@ -813,7 +868,11 @@ impl ApiDirectClient {
             .proxy_url
             .as_deref()
             .is_none_or(|v| v.trim().is_empty());
-        let send_fut = send_direct(client.post(&url).headers(headers).body(body_bytes), direct);
+        let send_fut = send_tracked(
+            client.post(&url).headers(headers).body(body_bytes),
+            direct,
+            submission,
+        );
         let resp = if first_byte_timeout.is_zero() {
             send_fut.await.map_err(|e| classify_reqwest_error(&e))?
         } else {
@@ -1101,6 +1160,21 @@ fn transport_io_kind(err: &reqwest::Error) -> Option<std::io::ErrorKind> {
     None
 }
 
+async fn send_tracked(
+    request: reqwest::RequestBuilder,
+    direct: bool,
+    submission: &mut SubmissionState,
+) -> reqwest::Result<reqwest::Response> {
+    *submission = SubmissionState::HttpInFlight;
+    let result = send_direct(request, direct).await;
+    match &result {
+        Err(e) if e.is_connect() || e.is_builder() => *submission = SubmissionState::NotSent,
+        Ok(response) if !response.status().is_success() => *submission = SubmissionState::Rejected,
+        _ => {}
+    }
+    result
+}
+
 async fn send_direct(
     request: reqwest::RequestBuilder,
     direct: bool,
@@ -1291,6 +1365,7 @@ mod tests {
                 ),
                 Duration::from_secs(2),
                 Duration::from_secs(2),
+                &mut SubmissionState::default(),
             )
             .await
             .unwrap();
@@ -1339,6 +1414,7 @@ mod tests {
                 ),
                 Duration::from_secs(2),
                 Duration::from_secs(2),
+                &mut SubmissionState::default(),
             )
             .await
             .unwrap();
@@ -1363,6 +1439,7 @@ mod tests {
                 ),
                 Duration::from_secs(2),
                 Duration::from_secs(2),
+                &mut SubmissionState::default(),
             )
             .await
             .unwrap();
@@ -1387,6 +1464,7 @@ mod tests {
                 ),
                 Duration::from_secs(2),
                 Duration::from_secs(2),
+                &mut SubmissionState::default(),
             )
             .await
             .unwrap();
@@ -1410,6 +1488,7 @@ mod tests {
                 ),
                 Duration::from_secs(2),
                 Duration::from_secs(2),
+                &mut SubmissionState::default(),
             )
             .await
             .unwrap();

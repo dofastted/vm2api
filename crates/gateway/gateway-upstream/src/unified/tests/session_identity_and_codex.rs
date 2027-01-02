@@ -2785,6 +2785,73 @@ async fn collect_siwc_stream(mut response: GatewayStreamResponse) -> Bytes {
 }
 
 #[tokio::test]
+async fn siwc_submission_uncertainty_stops_replay() {
+    use http_body_util::{BodyExt, Full};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let mut observed = Vec::new();
+    for stall in [true, false] {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let seen = hits.clone();
+        let (url, server) = spawn_qa_mock_server(move |request| {
+            let seen = seen.clone();
+            async move {
+                assert!(
+                    !request
+                        .into_body()
+                        .collect()
+                        .await
+                        .unwrap()
+                        .to_bytes()
+                        .is_empty()
+                );
+                seen.fetch_add(1, Ordering::SeqCst);
+                if stall {
+                    std::future::pending::<()>().await;
+                }
+                http::Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(Full::new(Bytes::from_static(b": ping\n\n")))
+                    .unwrap()
+            }
+        })
+        .await;
+        let (runner, key, _) = codex_two_slot_runner_with_stores_mode(
+            url.clone(),
+            url.clone(),
+            Arc::new(scheduler_core::SystemClock),
+            json!({"failover":{"max_account_switches":1,"first_byte_timeout_ms":250}}),
+            Arc::new(QaTestAuthStore),
+            Arc::new(QaTestLogSink),
+            true,
+        );
+        runner
+            .api_direct_client()
+            .set_siwc_endpoint_override(format!("{url}/v1/responses"));
+        let runner = runner.with_siwc_provider(Arc::new(FakeSiwcProvider {
+            proxy_url: url,
+            reports: Default::default(),
+            refreshes: Default::default(),
+        }));
+        let outcome = runner
+            .execute_unified(siwc_unified_request(&key, "siwc-uncertain", true, false))
+            .await
+            .unwrap();
+        server.abort();
+        let UnifiedExecutionOutcome::Immediate(resp) = outcome else {
+            panic!("expected pre-commit error")
+        };
+        observed.push((
+            hits.load(Ordering::SeqCst),
+            resp.status.as_u16(),
+            resp.headers
+                .get("x-should-retry")
+                .is_some_and(|v| v == "false"),
+        ));
+    }
+    assert_eq!(observed, [(1, 504, true), (1, 502, true)]);
+}
+
+#[tokio::test]
 async fn siwc_unified_fake_responses_covers_stream_nonstream_tools_429_and_once_only_usage() {
     let stream_body = "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp-siwc\"}}\n\nevent: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc-siwc\",\"call_id\":\"call-siwc\",\"name\":\"lookup\",\"arguments\":\"\"}}\n\nevent: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"item_id\":\"fc-siwc\",\"delta\":\"{}\"}\n\nevent: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc-siwc\",\"call_id\":\"call-siwc\",\"name\":\"lookup\",\"arguments\":\"{}\"}}\n\nevent: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg-siwc\",\"output_index\":1,\"content_index\":0,\"delta\":\"hello\"}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-siwc\",\"status\":\"completed\",\"usage\":{\"input_tokens\":4,\"output_tokens\":2,\"total_tokens\":6}}}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-siwc\",\"status\":\"completed\",\"usage\":{\"input_tokens\":4,\"output_tokens\":2,\"total_tokens\":6}}}\n\n";
     let (proxy_url, captured, server) = spawn_siwc_responses_proxy(vec![
