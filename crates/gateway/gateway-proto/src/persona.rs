@@ -1,4 +1,5 @@
 use crate::body_prep::{is_wrapped_system_reminder, strip_billing_lines_from_text};
+use crate::inbound::find_ascii_case_insensitive;
 use serde_json::Value;
 use std::collections::{BTreeSet, HashSet};
 
@@ -308,15 +309,6 @@ pub struct PersonaResponseMaskConfig {
     first_chars: BTreeSet<char>,
     pub include_billing_regex: bool,
     pub zero_replacement: String,
-}
-
-fn find_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
-    let h = haystack.as_bytes();
-    let n = needle.as_bytes();
-    if n.is_empty() || h.len() < n.len() {
-        return None;
-    }
-    (0..=(h.len() - n.len())).find(|&i| h[i..i + n.len()].eq_ignore_ascii_case(n))
 }
 
 fn match_reminder_open_tag(s: &str) -> Option<(usize, Option<&str>)> {
@@ -1020,6 +1012,29 @@ pub fn mask_persona_response_message_in_place(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn ascii_search_returns_first_match_at_utf8_byte_boundaries() {
+        for (haystack, needle, expected) in [
+            ("", "", None),
+            ("abc", "", None),
+            ("", "a", None),
+            ("ab", "abc", None),
+            ("abc", "xyz", None),
+            ("É", "é", None),
+            ("TaG-tag", "tAg", Some(0)),
+            ("end:TaG", "tag", Some(4)),
+            ("中文🙂TaG日本語", "TAG", Some("中文🙂".len())),
+            ("日本語🦀aBc中文", "AbC", Some("日本語🦀".len())),
+        ] {
+            let found = find_ascii_case_insensitive(haystack, needle);
+            assert_eq!(found, expected, "{haystack:?} / {needle:?}");
+            if let Some(start) = found {
+                assert!(haystack.is_char_boundary(start));
+                assert!(haystack.is_char_boundary(start + needle.len()));
+            }
+        }
+    }
 
     #[test]
     fn extracts_and_filters_cc_id_tagged_system_reminders() {
