@@ -25,6 +25,8 @@ type Hold = {
   request_id: string
   dispatched_at: string
   state: 'pending' | 'uncertain'
+  uncertain_resolvable?: boolean
+  wait_seconds?: number
   model: string | null
   slot: string | null
 }
@@ -47,6 +49,7 @@ export function QuotaEntry({
   onChoose: (choice: Choice) => void
 }) {
   const pending = item.state === 'pending'
+  const canResolve = pending || item.uncertain_resolvable === true
   return (
     <li className='space-y-3 rounded-lg border p-4 text-sm wrap-anywhere'>
       <div className='flex flex-wrap items-center justify-between gap-1'>
@@ -71,21 +74,29 @@ export function QuotaEntry({
         <dt>槽位</dt>
         <dd>{item.slot || '查不到'}</dd>
       </dl>
-      {pending ? (
+      {pending || item.uncertain_resolvable != null ? (
         <>
           <p className='text-muted-foreground'>
-            网关记录派发后已退出，未记录最终结果。退回会释放 1
-            次，记为已用会消耗 1 次。金额未知，不补扣。
+            {pending
+              ? '网关记录派发后已退出，未记录最终结果。'
+              : '无法确认原网关是否退出，请先核实请求已结束及上游执行结果。'}
+            {canResolve
+              ? '退回会释放 1 次，记为已用会消耗 1 次。金额未知，不补扣。'
+              : item.wait_seconds && item.wait_seconds > 0
+                ? `还需等待约 ${Math.ceil(item.wait_seconds / 60)} 分钟。`
+                : '暂不能处理，请刷新后核对。'}
           </p>
           <div className='flex flex-wrap gap-2'>
             <Button
               variant='outline'
+              disabled={!canResolve}
               onClick={() => onChoose({ item, decision: 'release' })}
             >
               上游没执行，退回 1 次
             </Button>
             <Button
               variant='outline'
+              disabled={!canResolve}
               onClick={() => onChoose({ item, decision: 'used' })}
             >
               上游已执行，记为已用
@@ -137,7 +148,11 @@ function Review({ keyId, epoch, onDemand }: ReviewProps & { epoch: number }) {
         throw new Error('登录会话已变更，请重新核对')
       return api<{ replayed: boolean }>(path, {
         method: 'POST',
-        body: JSON.stringify({ op_id: item.op_id, decision }),
+        body: JSON.stringify({
+          op_id: item.op_id,
+          decision,
+          ...(item.state === 'uncertain' && { allow_uncertain: true }),
+        }),
       })
     },
     onSuccess: ({ replayed }, { decision }) => {
@@ -291,6 +306,11 @@ function Review({ keyId, epoch, onDemand }: ReviewProps & { epoch: number }) {
               {choice.item.key_name || choice.item.api_key_id} · 请求号{' '}
               {choice.item.request_id}
               <br />
+              {choice.item.state === 'uncertain' && (
+                <strong className='block text-warn-3'>
+                  无法确认原网关是否退出。请求可能仍在执行，误判会导致次数记错。请核实该请求已结束，无法确认请取消。
+                </strong>
+              )}
               {release
                 ? '释放这 1 次预占，已用次数和金额不变。'
                 : '把这 1 次预占记为已用。金额未知，不补扣。'}

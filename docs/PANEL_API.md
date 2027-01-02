@@ -687,6 +687,7 @@ Claude `routing.quota` 的 5h/7d 闸分三段。`critical_band` 和 `gate_oversh
 | GET/POST | `/api-keys` |
 | PATCH/DELETE | `/api-keys/:id` |
 | GET | `/api-keys/:id/stats` |
+| GET/POST | `/quota-reconciliation` |
 | GET | `/request-logs` |
 | GET | `/request-logs/stats` |
 | GET | `/request-logs/:request_id` |
@@ -701,6 +702,10 @@ Claude `routing.quota` 的 5h/7d 闸分三段。`critical_band` 和 `gate_oversh
 `device_id_trust`（`trusted` | `untrusted`，缺省 `trusted`）是入站设备标识的信任边界，仅管理员可在创建和 PATCH 时设置（非管理员带上会被忽略），列表与 PATCH 响应都会返回。`trusted` 与现在的行为完全一致。`untrusted` 表示这把密钥后面是中转站（例如 new-api 一类把多个终端用户经同一把密钥转发进来、共用同一个 `device_id` 的服务）：Node 与 Rust 网关在构造风控身份时把入站 `device_id`（含 `machine_id` 兜底）置空，于是这把密钥的请求既不写设备封禁，也不被已有的设备封禁行拦截；会话封禁、拒答指纹、相似拦截、硬正则与 JEV 照常。`device_block_enabled` 的全局默认值不变。改成 `untrusted` 不会删除此前由该密钥写入的设备封禁行，需要时在「拒答缓存」里按 `device_id` 解封。其他取值返回 400 `invalid_device_id_trust`；PATCH 传 `null` 或空串恢复为 `trusted`，不带这个字段则保持原值。请求日志里的 `inbound_device_id` 仍记录原始值，便于排查。
 
 `GET /api-keys/:id/stats` 是该密钥近 30 天用量：上海日桶、模型分布、VM 分布。不是 VM 的上游额度窗口。
+
+`GET /quota-reconciliation` 仅供管理员会话核对请求次数。`pending` 统计已确认网关退出的预占，`uncertain` 统计无法确认原网关状态的全部预占，其中从派发起满 30 分钟的数量为 `uncertain_ready`。总览只提醒 `pending` 和 `uncertain_ready`，密钥页仍列出全部未决记录，逐条返回 `uncertain_resolvable` 和剩余等待秒数 `wait_seconds`。到时不会自动退回。
+
+管理员须先确认请求已经结束并核实上游执行结果，再同源 `POST /quota-reconciliation`，每次只提交一个 `op_id` 和一个 `decision`。`release` 释放一次预占，`used` 将一次预占记为已用，均不调整金额。处理 `uncertain` 记录还须显式提交 `allow_uncertain: true`，省略时按 `false` 处理。持有进程仍在运行、未满足处理条件或核对结果冲突时返回 409。相同决定重复提交返回 `replayed: true`，不会重复计次。
 
 attempts：每次选中的 VM/账号、错误域、cooldown、提交边界、终态。`normal` 摘要；`debug` 另存入站原文及脱敏出站数据。`outbound_body` 仍为最后一次真正 POST 给 worker 的 envelope body，Node → worker 的头为 `worker_envelope_headers`。`outbound_headers_source=cli_final` 表示 `outbound_headers` 来自 cli-node 完成组装、CCH 和长度处理后的最终 fetch 调用边界；不包含底层补的 Host / HTTP/2 伪头，凭证及未知自定义头值已在 CLI 脱敏。每次重试覆盖，最后一次尝试未回传则 source=`unavailable`、headers=null，绝不以 envelope 代替。旧记录没有 source，原值不能视作最终值。最终 HTTP body 字节仍不在日志里。该功能需升级 Node、web 与 cli-node，旧 CLI 不支持回传。`X-Request-ID` 回写。`X-Kin-Debug` / `X-Kin-Log` 可单请求覆盖，但出站数据仅按管理员配置的 debug 采样保存。
 

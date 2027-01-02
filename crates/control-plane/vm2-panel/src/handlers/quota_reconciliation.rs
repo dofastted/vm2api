@@ -120,6 +120,8 @@ fn fill_hints(list: &mut Value, hints: Vec<DispatchHint>) {
 struct Action {
     op_id: String,
     decision: Decision,
+    #[serde(default)]
+    allow_uncertain: bool,
 }
 
 async fn resolve(
@@ -151,6 +153,7 @@ async fn resolve(
         &data.store,
         &action.op_id,
         action.decision,
+        action.allow_uncertain,
         actor,
         auth.user_id.as_deref(),
     );
@@ -159,7 +162,7 @@ async fn resolve(
             StatusCode::CONFLICT,
             &fail_body(
                 "not_pending",
-                "无法确认网关已退出或记录已变更，请刷新后核对",
+                "当前预占尚不能处理或记录已变更，请刷新后核对",
             ),
         ),
         Ok(Ok(result)) => json(
