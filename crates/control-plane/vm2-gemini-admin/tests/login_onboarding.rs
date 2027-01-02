@@ -2078,6 +2078,9 @@ mod enable_seats {
     struct Host {
         envs: Mutex<[Value; 2]>,
         proxy: Mutex<Option<Value>>,
+        candidates: Mutex<Vec<Value>>,
+        limit: AtomicUsize,
+        writes: Mutex<Vec<String>>,
         enables: Mutex<Vec<String>>,
         lists: AtomicUsize,
         fail_once: AtomicBool,
@@ -2093,9 +2096,14 @@ mod enable_seats {
             if self.subnet.load(Ordering::SeqCst) {
                 proxy["host"] = json!(url::Url::parse(PROXY_URL).unwrap().host_str());
             }
-            vec![proxy]
+            let mut rows = vec![proxy];
+            rows.extend(self.candidates.lock().iter().cloned());
+            rows
         }
         fn with_auth(&self, id: &str) -> Option<Value> {
+            if let Some(row) = self.candidates.lock().iter().find(|r| r["id"] == id) {
+                return Some(row.clone());
+            }
             if let Some(row) = self.proxy.lock().as_ref()
                 && row["id"] == id
                 && row["url"].is_string()
@@ -2105,7 +2113,7 @@ mod enable_seats {
             Pool.with_auth(id)
         }
         fn bind_limit_gemini(&self) -> Option<f64> {
-            Some(1.0)
+            Some(self.limit.load(Ordering::SeqCst) as f64)
         }
     }
 
@@ -2120,6 +2128,22 @@ mod enable_seats {
                     tokio::task::yield_now().await;
                 }
                 return Ok(snapshot);
+            }
+            if matches!(op, "create" | "authorize-rt") {
+                let proxy = payload["proxy_id"].as_str().unwrap();
+                self.writes.lock().push(proxy.to_owned());
+                tokio::task::yield_now().await;
+                if op == "create" && payload["oauth_account"].is_null() {
+                    let mut env = base_env("unverified");
+                    env["id"] = json!("gemini-cccccccccccccccccccccccc");
+                    env["proxy_id"] = json!(proxy);
+                    return Ok(env);
+                }
+                let index = usize::from(payload["id"] == OTHER);
+                let mut envs = self.envs.lock();
+                assert_eq!(envs[index]["proxy_id"], proxy);
+                envs[index]["auth_state"] = json!("authorized");
+                return Ok(envs[index].clone());
             }
             let id = payload["id"].as_str().unwrap();
             let index = match id {
@@ -2185,6 +2209,9 @@ mod enable_seats {
                 json!({"id":"px-1", "enabled":true, "status":"ok", "bound_vm_ids":["vm-a"]}),
             )),
             enables: Mutex::default(),
+            candidates: Mutex::default(),
+            limit: AtomicUsize::new(1),
+            writes: Mutex::default(),
             lists: AtomicUsize::new(0),
             fail_once: AtomicBool::new(false),
             delay_second_list: AtomicBool::new(false),
@@ -2207,6 +2234,134 @@ mod enable_seats {
             .handle(&PanelRequest::new("POST", &path))
             .await
             .unwrap()
+    }
+
+    async fn restore(panel: &Arc<GeminiPanel>, id: &str, route: &str) -> (u16, Value) {
+        panel_call(
+            panel,
+            if route == "import" { "POST" } else { "PUT" },
+            &format!("/api/panel/gemini/environments/{id}/{route}"),
+            Some(json!({"refresh_token":"1//0test-refresh-token-for-seat-check"})),
+        )
+        .await
+    }
+
+    fn candidate(id: &str, ip: &str) -> Value {
+        json!({"id":id,"enabled":true,"status":"ok","host":ip,"url":format!("socks5h://{ip}:1080")})
+    }
+
+    #[tokio::test]
+    async fn disabled_restore_checks_capacity_subnet_and_health_before_writing() {
+        for route in ["import", "authorization"] {
+            for code in [
+                "gemini_proxy_seat_taken",
+                "gemini_proxy_slash24_conflict",
+                "gemini_proxy_unavailable",
+            ] {
+                let (panel, host) = fixture("disabled", "authorized");
+                host.candidates
+                    .lock()
+                    .push(candidate("px-2", "198.51.100.8"));
+                if code == "gemini_proxy_slash24_conflict" {
+                    host.subnet.store(true, Ordering::SeqCst);
+                    host.envs.lock()[1]["proxy_id"] = json!("px-2");
+                } else if code == "gemini_proxy_unavailable" {
+                    host.envs.lock()[1]["auth_state"] = json!("disabled");
+                    host.proxy.lock().as_mut().unwrap()["status"] = json!("fail");
+                }
+                let before = host.envs.lock().clone();
+                let (status, body) = restore(&panel, ENV, route).await;
+                assert_eq!(status, 409, "{route} {code}");
+                assert_eq!(body["error"]["code"], code);
+                assert!(host.writes.lock().is_empty());
+                assert_eq!(*host.envs.lock(), before);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn disabled_restore_rechecks_proxy_health_after_claiming() {
+        for route in ["authorization", "import"] {
+            let (panel, host) = fixture("disabled", "disabled");
+            host.lists.store(1, Ordering::SeqCst);
+            host.delay_second_list.store(true, Ordering::SeqCst);
+            let mut restoring = std::pin::pin!(restore(&panel, ENV, route));
+            assert!(futures_util::poll!(&mut restoring).is_pending());
+            host.proxy.lock().as_mut().unwrap()["status"] = json!("fail");
+            let (status, body) = restoring.await;
+            assert_eq!(status, 409, "{route}");
+            assert_eq!(body["error"]["code"], "gemini_proxy_unavailable");
+            assert!(host.writes.lock().is_empty());
+            assert_eq!(host.envs.lock()[0]["auth_state"], "disabled");
+        }
+    }
+
+    #[tokio::test]
+    async fn active_refresh_keeps_the_existing_binding() {
+        for route in ["import", "authorization"] {
+            let (panel, host) = fixture("authorized", "authorized");
+            host.proxy.lock().as_mut().unwrap()["status"] = json!("fail");
+            assert_eq!(restore(&panel, ENV, route).await.0, 200);
+            assert_eq!(*host.writes.lock(), ["px-1"]);
+            assert_eq!(host.lists.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_import_and_reauthorization_share_the_last_seat() {
+        let (panel, host) = fixture("disabled", "disabled");
+        let (a, b) = tokio::join!(biased; restore(&panel, ENV, "import"), restore(&panel, OTHER, "authorization"));
+        assert_eq!((a.0, b.0), (200, 409));
+        assert_eq!(b.1["error"]["code"], "gemini_proxy_seat_taken");
+        assert_eq!(*host.writes.lock(), ["px-1"]);
+        assert_eq!(host.envs.lock()[0]["auth_state"], "authorized");
+        assert_eq!(host.envs.lock()[1]["auth_state"], "disabled");
+    }
+
+    async fn auto_create(panel: &Arc<GeminiPanel>) -> (u16, Value) {
+        panel_call(
+            panel,
+            "POST",
+            "/api/panel/gemini/environments",
+            Some(json!({"name":"new","auto_allocate_proxy":true})),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn auto_pick_skips_active_subnet_only_for_single_seat_proxies() {
+        for limit in [1, 2] {
+            let (panel, host) = fixture("authorized", "disabled");
+            host.subnet.store(true, Ordering::SeqCst);
+            host.limit.store(limit, Ordering::SeqCst);
+            *host.candidates.lock() = vec![
+                candidate("px-2", "198.51.100.8"),
+                candidate("px-3", "192.0.2.1"),
+            ];
+            assert_eq!(auto_create(&panel).await.0, 200);
+            assert_eq!(
+                *host.writes.lock(),
+                [if limit == 1 { "px-3" } else { "px-2" }]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn auto_pick_refuses_the_last_candidate_on_a_pending_subnet() {
+        let (panel, host) = fixture("disabled", "disabled");
+        host.subnet.store(true, Ordering::SeqCst);
+        host.candidates
+            .lock()
+            .push(candidate("px-2", "198.51.100.8"));
+        let mut enabling = std::pin::pin!(enable(&panel, ENV));
+        assert!(futures_util::poll!(&mut enabling).is_pending());
+        assert_eq!(*host.enables.lock(), [ENV]);
+        host.subnet.store(false, Ordering::SeqCst);
+        let (status, body) = auto_create(&panel).await;
+        assert_eq!(status, 409);
+        assert_eq!(body["error"]["code"], "gemini_no_unique_proxy");
+        assert!(host.writes.lock().is_empty());
+        assert_eq!(enabling.await.status, 200);
     }
 
     #[tokio::test]

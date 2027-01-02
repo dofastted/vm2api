@@ -55,12 +55,7 @@ fn binding_subnet(geo: Option<&str>, host: Option<&str>) -> Option<String> {
         .or_else(|| host.and_then(ipv4_slash24))
 }
 
-pub fn active_slash24_holders(
-    environments: &[Value],
-    pool: &dyn ProxyPoolView,
-    target_proxy_id: &str,
-    exclude_env_id: Option<&str>,
-) -> Vec<String> {
+fn subnet_lookup(pool: &dyn ProxyPoolView) -> impl FnMut(&str) -> Option<String> + '_ {
     let mut by_id: HashMap<String, String> = HashMap::new();
     for p in pool.proxies(None) {
         if let Some(pid) = p.get("id").and_then(Value::as_str)
@@ -69,15 +64,24 @@ pub fn active_slash24_holders(
             by_id.insert(pid.to_owned(), s24);
         }
     }
-    let resolve = |pid: &str, map: &mut HashMap<String, String>| -> Option<String> {
-        if let Some(s) = map.get(pid) {
+    move |pid| {
+        if let Some(s) = by_id.get(pid) {
             return Some(s.clone());
         }
         let s = pool.with_auth(pid).as_ref().and_then(proxy_slash24)?;
-        map.insert(pid.to_owned(), s.clone());
+        by_id.insert(pid.to_owned(), s.clone());
         Some(s)
-    };
-    let Some(target_s24) = resolve(target_proxy_id, &mut by_id) else {
+    }
+}
+
+pub fn active_slash24_holders(
+    environments: &[Value],
+    pool: &dyn ProxyPoolView,
+    target_proxy_id: &str,
+    exclude_env_id: Option<&str>,
+) -> Vec<String> {
+    let mut resolve = subnet_lookup(pool);
+    let Some(target_s24) = resolve(target_proxy_id) else {
         return Vec::new();
     };
     environments
@@ -94,7 +98,7 @@ pub fn active_slash24_holders(
             if pid.is_empty() {
                 return None;
             }
-            let s24 = resolve(pid, &mut by_id)?;
+            let s24 = resolve(pid)?;
             (s24 == target_s24).then_some(eid)
         })
         .collect()
@@ -481,7 +485,11 @@ impl GeminiPanel {
         let mut counts = seat_counts(envs);
         add_pending(&mut counts, &pending);
         let mut ips = HashSet::new();
+        let mut subnets = HashSet::new();
         if requested.is_none() && limit == 1 {
+            let mut resolve = subnet_lookup(pool);
+            subnets.extend(counts.keys().filter_map(|id| resolve(id)));
+            subnets.extend(pending.iter().filter_map(|hold| hold.subnet.clone()));
             for env in envs
                 .iter()
                 .filter(|e| e["auth_state"].as_str().map(trim) != Some("disabled"))
@@ -532,6 +540,7 @@ impl GeminiPanel {
                     .is_none_or(|s| s.allow_platform_proxy_fallback()),
                 &counts,
                 &mut ips,
+                &subnets,
                 limit,
             )
             .ok_or_else(|| PanelError::host("gemini_no_unique_proxy", 409))?
@@ -1254,6 +1263,7 @@ mod tests {
                 false,
                 &HashMap::from([("b".into(), n)]),
                 &mut HashSet::new(),
+                &HashSet::new(),
                 limit,
             )
         };
@@ -1592,6 +1602,7 @@ mod tests {
                 false,
                 &HashMap::from([("px-1".into(), used)]),
                 &mut HashSet::from(["192.0.2.1".into()]),
+                &HashSet::new(),
                 limit,
             )
         };
