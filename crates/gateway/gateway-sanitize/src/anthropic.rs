@@ -339,6 +339,16 @@ pub enum ThinkingSignaturePolicy {
     StripAll,
 }
 
+impl ThinkingSignaturePolicy {
+    pub fn preserves_signatures(self, draft: &AttemptDraft, replace_active: bool) -> bool {
+        match self {
+            Self::PreserveAll => true,
+            Self::StripAll => replace_active && draft_has_anthropic_thinking_signature(draft),
+            Self::PreserveTargetAccountOnly => draft_has_anthropic_thinking_signature(draft),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct AnthropicSanitizerConfig {
     /// Defaults to false so third-party brand scrubbing only runs when explicitly opted in.
@@ -3754,15 +3764,7 @@ impl AnthropicPreSanitizer {
         if apply_signature_pool && replace_active {
             Self::replace_thinking_signatures_in_draft(draft, ctx, &cfg.thinking_signature_pool);
         }
-        draft.preserve_thinking_signatures = match sig_policy {
-            ThinkingSignaturePolicy::PreserveAll => true,
-            ThinkingSignaturePolicy::StripAll => {
-                replace_active && draft_has_anthropic_thinking_signature(draft)
-            }
-            ThinkingSignaturePolicy::PreserveTargetAccountOnly => {
-                draft_has_anthropic_thinking_signature(draft)
-            }
-        };
+        draft.preserve_thinking_signatures = sig_policy.preserves_signatures(draft, replace_active);
         // Run before API-Direct exemption and boundary mapping so advisor pairing compares client-domain `srvtoolu_*` ids.
         strip_unreplayable_advisor_history(draft, ctx);
 
@@ -3780,7 +3782,9 @@ impl AnthropicPreSanitizer {
         }
 
         // Capture inbound cwd before purification or scrubbing can alter `# Environment`.
-        draft.detected_caller_cwd = detect_caller_cwd(draft);
+        if draft.detected_caller_cwd.is_none() {
+            draft.detected_caller_cwd = detect_caller_cwd(draft);
+        }
 
         // Official CC passthrough still requires session purification on switch, purified follow-up, or retry.
         let run_session_purify = ctx.slot_switched
@@ -3951,6 +3955,7 @@ impl AnthropicPreSanitizer {
         let mut open_loop_stripped_turns: HashSet<u32> = HashSet::new();
         let mut open_loop_surviving_thinking_turns: HashSet<u32> = HashSet::new();
         let old_items = std::mem::take(draft.items_mut());
+        let base_turn = old_items.first().map_or(0, |item| item.turn_index);
         let old_len = old_items.len();
         let mut staged: Vec<(usize, FlatItem)> = Vec::with_capacity(old_len);
 
@@ -4061,7 +4066,7 @@ impl AnthropicPreSanitizer {
         }
 
         *draft.items_mut() = kept;
-        remap_draft_after_item_removal(draft, &old_to_new_last);
+        remap_draft_after_item_removal(draft, &old_to_new_last, base_turn);
 
         if open_loop_thinking_broken && !matches!(draft.params().thinking, ThinkingMode::Disabled) {
             draft.params_mut().thinking = ThinkingMode::Disabled;
@@ -4255,6 +4260,7 @@ impl AnthropicPreSanitizer {
         });
         if need_drop_items {
             let old_items = std::mem::take(draft.items_mut());
+            let base_turn = old_items.first().map_or(0, |item| item.turn_index);
             let old_len = old_items.len();
             let mut old_to_new_last = vec![None; old_len];
             let mut kept_items = Vec::with_capacity(old_len);
@@ -4273,7 +4279,7 @@ impl AnthropicPreSanitizer {
                 }
             }
             *draft.items_mut() = kept_items;
-            remap_draft_after_item_removal(draft, &old_to_new_last);
+            remap_draft_after_item_removal(draft, &old_to_new_last, base_turn);
         }
     }
 
@@ -5721,6 +5727,7 @@ fn strip_unreplayable_advisor_history(draft: &mut AttemptDraft, ctx: &SlotContex
         return;
     };
     let old_items = std::mem::take(draft.items_mut());
+    let base_turn = old_items.first().map_or(0, |item| item.turn_index);
     let mut old_to_new_last: Vec<Option<usize>> = vec![None; old_items.len()];
     let mut kept: Vec<FlatItem> = Vec::with_capacity(old_items.len());
     for (idx, item) in old_items.into_iter().enumerate() {
@@ -5731,7 +5738,7 @@ fn strip_unreplayable_advisor_history(draft: &mut AttemptDraft, ctx: &SlotContex
         kept.push(item);
     }
     *draft.items_mut() = kept;
-    remap_draft_after_item_removal(draft, &old_to_new_last);
+    remap_draft_after_item_removal(draft, &old_to_new_last, base_turn);
 }
 
 fn compute_open_tool_loop_start(items: &[FlatItem]) -> usize {
@@ -5761,8 +5768,12 @@ fn compute_open_tool_loop_start(items: &[FlatItem]) -> usize {
         .unwrap_or(items.len())
 }
 
-fn remap_draft_after_item_removal(draft: &mut AttemptDraft, old_to_new_last: &[Option<usize>]) {
-    let mut current_turn = 0u32;
+fn remap_draft_after_item_removal(
+    draft: &mut AttemptDraft,
+    old_to_new_last: &[Option<usize>],
+    base_turn: u32,
+) {
+    let mut current_turn = base_turn;
     let mut prev_role: Option<FlatRole> = None;
     for item in draft.items_mut() {
         if let Some(prev) = prev_role {

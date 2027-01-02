@@ -2604,6 +2604,33 @@ pub(super) fn group_draft_items_by_turn(
         .collect()
 }
 
+fn cached_segment_aligned(hit: &gateway_proto::SegmentRecord, raw_len: usize) -> bool {
+    hit.sanitized
+        .as_ref()
+        .and_then(Value::as_array)
+        .is_none_or(|items| items.len() == raw_len)
+}
+
+fn reusable_turn_count(
+    channel: SanitizerChannel,
+    matched: &gateway_proto::TurnPrefixMatch,
+    raw: &[(u32, Value, Vec<Option<gateway_ir::CacheTtl>>)],
+) -> usize {
+    let count = matched.matched_turn_count.min(raw.len());
+    if channel != SanitizerChannel::ManagedThirdParty {
+        return count;
+    }
+    matched
+        .matched_turns
+        .iter()
+        .zip(raw)
+        .take(count)
+        .take_while(|(hit, (_, _, ttls))| {
+            cached_segment_aligned(hit, ttls.len()) || ttls.iter().all(Option::is_none)
+        })
+        .count()
+}
+
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(super) fn run_sanitizer_with_prefix_cache(
     cache_mutex: &Mutex<gateway_proto::SanitizerPrefixCache>,
@@ -2857,7 +2884,7 @@ pub(super) fn run_sanitizer_with_prefix_cache(
         {
             *first = compute_segment_digest(&serde_json::json!([system, first]));
         }
-        let prepared = cache_mutex.lock().unwrap().prepare_for_channel(
+        let mut prepared = cache_mutex.lock().unwrap().prepare_for_channel(
             *ch,
             ns,
             &scoped_session,
@@ -2871,6 +2898,12 @@ pub(super) fn run_sanitizer_with_prefix_cache(
                 limits: None,
             },
         )?;
+        if *ch == SanitizerChannel::ManagedThirdParty
+            && let Some(hit) = &prepared.system_hit
+            && !cached_segment_aligned(hit, draft.directives().len())
+        {
+            prepared.system_hit = None;
+        }
         Some((
             *ch,
             raw_sys,
@@ -2940,7 +2973,7 @@ pub(super) fn run_sanitizer_with_prefix_cache(
         let fast_skip_plan =
             if fast_skip_eligible {
                 let pre_turn_match = prepared.resolve_turn_prefix(None, &turn_digests);
-                let pre_reused = pre_turn_match.matched_turn_count.min(raw_turns.len());
+                let pre_reused = reusable_turn_count(ch, &pre_turn_match, &raw_turns);
                 let pre_frozen_sys: Option<(Vec<SystemDirective>, Vec<usize>)> =
                     if let (Some(raw_s), Some(hit)) =
                         (raw_sys.as_ref(), prepared.system_hit.as_ref())
@@ -3036,7 +3069,7 @@ pub(super) fn run_sanitizer_with_prefix_cache(
             if pre_frozen_sys.is_some() {
                 draft.directives_mut().clear();
             }
-            if pre_frozen_tools.is_some() {
+            if pre_frozen_tools.is_some() && tool_name_pairs.is_empty() {
                 draft.tools_mut().clear();
             }
             if pre_reused > 0 {
@@ -3133,6 +3166,11 @@ pub(super) fn run_sanitizer_with_prefix_cache(
                     slot_ctx,
                     &anthropic_cfg.thinking_signature_pool,
                 );
+            }
+            if pre_reused > 0 {
+                draft.preserve_thinking_signatures = anthropic_cfg
+                    .thinking_signature_policy(slot_ctx)
+                    .preserves_signatures(draft, defer_anthropic_sig_replace);
             }
             return Ok(Some((ch, commit)));
         }
@@ -3247,7 +3285,7 @@ pub(super) fn run_sanitizer_with_prefix_cache(
     let turn_match = prepared.resolve_turn_prefix(None, &turn_digests);
     let can_lock_turns = san_turns.len() == raw_turns.len();
     let reused = if can_lock_turns {
-        turn_match.matched_turn_count.min(raw_turns.len())
+        reusable_turn_count(ch, &turn_match, &raw_turns)
     } else {
         0
     };
