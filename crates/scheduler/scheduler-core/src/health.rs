@@ -2066,6 +2066,14 @@ pub fn apply_gemini_host_scoped_cooldown(
                 updated_at_ms: now_ms,
             });
         }
+        let until = entry.until_ms;
+        if failure.http_status == 429
+            && !lease.is_ephemeral_probe
+            && let Some(test) = &mut st.pending_gemini_test
+            && (test.model == scope || test.group_scope.as_ref() == Some(&scope))
+        {
+            test.concurrent_quota_until_ms = test.concurrent_quota_until_ms.max(Some(until));
+        }
         st.sync_fast(&node_rt.fast);
         dur_ms
     };

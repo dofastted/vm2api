@@ -836,6 +836,18 @@ fn gemini_only_model_tests_admit_and_deadlines_never_auto_release() {
         verdict(&refresh_reauth, 4).gemini.unwrap().status,
         "reauth_required"
     );
+    let successful_probe = step(reauth, test, 6, json!({"http_status":200}));
+    assert!(verdict(&successful_probe, 6).gemini.unwrap().available());
+    for held in [logged_out, revoked, refresh_reauth] {
+        let restored = hydrate_from_persisted(channel, &export_long_lived_slots(&held, 5), 5);
+        for state in [held, restored] {
+            let retested = step(state, test, 6, json!({"http_status":200}));
+            assert_eq!(
+                verdict(&retested, 6).gemini.unwrap().status,
+                "reauth_required"
+            );
+        }
+    }
 }
 
 #[test]

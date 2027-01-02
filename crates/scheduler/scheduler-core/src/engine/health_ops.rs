@@ -1,8 +1,9 @@
 use super::SchedulerEngine;
+use crate::admission::format_quota_group_scope;
 use crate::health::{self, FailureVerdict};
 use crate::health_shadow::CredentialHealthTracker;
 use crate::lease::ActiveLease;
-use crate::node_state::TransientBanHold;
+use crate::node_state::{ModelCooldownEntry, PendingGeminiTest, TransientBanHold};
 use crate::snapshot::IndexedSnapshot;
 use crate::transient_ban;
 use compact_str::CompactString;
@@ -10,11 +11,15 @@ use scheduler_proto::{
     CredentialHealthMode, CredentialHealthPolicy, ErrorClass, FailureReport,
     HealthBreakerResetRequest, HealthBreakerResetResponse, HealthCredentialReplacedRequest,
     HealthCredentialReplacedResponse, HealthObserveRequest, HealthObserveResponse,
-    HealthShadowReportResponse, NodeKey, NodeType, PersistedCredentialHealthDto,
-    SchedulerEventKind, UnrestRequest, UnrestResponse,
+    HealthShadowReportResponse, NodeKey, NodePenaltyDto, NodeType, PenaltyDeleteKeyDto,
+    PersistedCredentialHealthDto, SchedulerEventKind, UnrestRequest, UnrestResponse,
 };
 use std::collections::HashSet;
 use std::sync::Arc;
+
+fn is_gemini_quota_cooldown(entry: &ModelCooldownEntry) -> bool {
+    matches!(entry.reason.as_str(), "quota_exhausted" | "rate_limit_429")
+}
 
 fn user_action_unschedulable_reason(action: credential_health::UserAction) -> &'static str {
     match action {
@@ -197,9 +202,137 @@ impl SchedulerEngine {
         self.nodes.get(key)?.inner.lock().gemini_recheck.clone()
     }
 
-    pub fn observe_health(&self, req: HealthObserveRequest) -> HealthObserveResponse {
-        let _guard = self.health_tracker.lock_codex(&req.node_key);
-        if !self.health_tracker.accepts(&req.node_key, &req.codex_grant) {
+    pub fn begin_gemini_model_test(&self, key: &str, model: &str, group: Option<&str>) {
+        if let Some(rt) = self.nodes.get(key) {
+            rt.inner.lock().pending_gemini_test = Some(Box::new(PendingGeminiTest {
+                model: model.into(),
+                group_scope: group.and_then(format_quota_group_scope),
+                concurrent_quota_until_ms: None,
+            }));
+        }
+    }
+
+    fn reconcile_gemini_test_quota(&self, req: &HealthObserveRequest, now: u64) -> bool {
+        let Some(rt) = self.nodes.get(&req.node_key) else {
+            return false;
+        };
+        let mut st = rt.inner.lock();
+        let pending = st.pending_gemini_test.take();
+        st.gemini_recheck = None;
+        let retry = match req.http_status {
+            Some(200) if st.effective_schedulable() && !st.permanent_unschedulable => None,
+            Some(429) if req.retry_at_ms.is_some_and(|at| at > now) => req.retry_at_ms,
+            _ => return false,
+        };
+        let Some(model) = req
+            .raw_json
+            .as_ref()
+            .and_then(|raw| raw["model"].as_str())
+            .filter(|m| !m.is_empty() && m.len() <= 256 && *m != "*" && !m.starts_with("group:"))
+        else {
+            return false;
+        };
+        let Some(node_id) = req.node_key.strip_prefix("gemini_env:") else {
+            return false;
+        };
+        let group_scope = req
+            .quota_scope_id
+            .as_deref()
+            .filter(|_| req.quota_scope_kind.as_deref() == Some("quota_group"))
+            .and_then(format_quota_group_scope)
+            .or_else(|| {
+                pending
+                    .filter(|t| t.model == model)
+                    .and_then(|t| t.group_scope)
+            });
+        let mut changed = false;
+        for scope in [Some(model), group_scope.as_deref()].into_iter().flatten() {
+            let Some(entry) = st
+                .model_cooldowns
+                .get_mut(scope)
+                .filter(|e| is_gemini_quota_cooldown(e))
+            else {
+                continue;
+            };
+            if let Some(until) = retry {
+                entry.until_ms = until;
+                self.delta_ring.record_penalty_upsert(NodePenaltyDto {
+                    node_key: req.node_key.clone(),
+                    node_type: NodeType::GeminiEnv,
+                    node_id: node_id.into(),
+                    model_scope: scope.into(),
+                    reason: entry.reason.clone(),
+                    cooldown_until_ms: until,
+                    ladder_step: entry.ladder_step,
+                    permanent: false,
+                    updated_at_ms: now,
+                    codex_grant: Default::default(),
+                });
+            } else {
+                st.model_cooldowns.remove(scope);
+                self.delta_ring.record_penalty_delete(PenaltyDeleteKeyDto {
+                    node_key: req.node_key.clone(),
+                    model_scope: scope.into(),
+                    codex_grant: Default::default(),
+                });
+            }
+            changed = true;
+        }
+        if let Some(group) = group_scope
+            .as_deref()
+            .and_then(|s| s.strip_prefix("group:"))
+            && let Some(entry) = st
+                .model_group_cooldowns
+                .get_mut(group)
+                .filter(|e| is_gemini_quota_cooldown(e))
+        {
+            if let Some(until) = retry {
+                entry.until_ms = until;
+            } else {
+                st.model_group_cooldowns.remove(group);
+            }
+            changed = true;
+        }
+        if changed {
+            st.sync_fast(&rt.fast);
+            self.persistence_wake.notify_one();
+        }
+        changed && retry.is_none()
+    }
+
+    pub fn observe_health(&self, mut req: HealthObserveRequest) -> HealthObserveResponse {
+        let guard = self.health_tracker.lock_codex(&req.node_key);
+        let host = self.uses_gemini_model_test(&req.node_key);
+        let model_test = host && req.source == "model_test";
+        let now = self.now_ms();
+        let reject_test = model_test
+            && self.nodes.get(&req.node_key).is_some_and(|rt| {
+                let mut st = rt.inner.lock();
+                let last = st.gemini_health.as_ref().and_then(|h| h.last_test.as_ref());
+                if let (Some(at), Some(last)) = (req.observed_at_ms, last)
+                    && at < last.observed_at_ms
+                {
+                    return true;
+                }
+                let model = req.raw_json.as_ref().and_then(|raw| raw["model"].as_str());
+                let Some(until) = st
+                    .pending_gemini_test
+                    .as_ref()
+                    .filter(|test| Some(test.model.as_str()) == model)
+                    .and_then(|test| test.concurrent_quota_until_ms)
+                else {
+                    return false;
+                };
+                if req.http_status == Some(200) {
+                    st.pending_gemini_test = None;
+                    return true;
+                }
+                if req.http_status == Some(429) {
+                    req.retry_at_ms = req.retry_at_ms.max(Some(until));
+                }
+                false
+            });
+        if reject_test || !self.health_tracker.accepts(&req.node_key, &req.codex_grant) {
             return HealthObserveResponse {
                 ok: false,
                 accepted: 0,
@@ -208,25 +341,24 @@ impl SchedulerEngine {
                 verdict: None,
             };
         }
-        let now = self.now_ms();
         let snap = self.config.load();
         let resp = self
             .health_tracker
             .observe_request(&req, &snap.raw, &self.delta_ring, now);
-        let host = self.uses_gemini_model_test(&req.node_key);
-        // `accepted` counts state transitions; a repeated 200 in the same ms still completes this generation's test.
-        if host
-            && resp.ok
-            && req.source == "model_test"
-            && let Some(rt) = self.nodes.get(&req.node_key)
-        {
-            rt.inner.lock().gemini_recheck = None;
-        }
         if (resp.mode == CredentialHealthMode::Enforce || host) && resp.accepted > 0 {
             if let Some(v) = self.health_tracker.verdict_for(req.node_key.as_str(), now) {
                 if !resp.breaker_tripped || (v.gemini.is_some() && !v.quarantined) {
                     self.apply_health_verdict_to_node(req.node_key.as_str(), &v);
                 }
+            }
+        }
+        if model_test && resp.ok {
+            let cleared = self.reconcile_gemini_test_quota(&req, now);
+            drop(guard);
+            if cleared {
+                self.try_handoff_for_node(&req.node_key);
+            } else if req.http_status == Some(429) {
+                self.schedule_node_wakeup_if_needed(&req.node_key, now);
             }
         }
         resp
@@ -312,6 +444,7 @@ impl SchedulerEngine {
             && failure.error_signature.as_deref() == Some(health::GEMINI_MODEL_QUOTA_EXHAUSTED)
             && failure.retry_after_sec.is_some_and(|delay| delay > 0)
         {
+            let _guard = self.health_tracker.lock_codex(&lease.node_key);
             health::apply_gemini_host_scoped_cooldown(
                 lease,
                 failure,
