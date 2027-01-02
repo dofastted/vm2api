@@ -44,7 +44,7 @@ import {
   type VmBatchProgress,
   type VmBatchResetMode,
 } from '@/features/vm/vm-batch-model'
-import { VM_RESET_CHOICES } from './reset-start-copy'
+import { VM_RESET_CHOICES } from './lifecycle/start-and-reset'
 
 const ACTION_META: Record<
   VmBatchAction,
