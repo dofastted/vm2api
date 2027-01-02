@@ -1060,19 +1060,27 @@ impl PreCommitErrorCtx {
                     PreCommitTail::Bytes(rendered.body)
                 } else if self.proto == WireProtocol::Gemini
                     && self.endpoint_kind.gemini_alt_sse()
-                    && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&rendered.body)
+                    && let Ok(mut val) = serde_json::from_slice::<serde_json::Value>(&rendered.body)
                     && val
                         .get("error")
                         .and_then(|e| e.get("details"))
                         .and_then(|d| d.as_array())
                         .is_some_and(|a| !a.is_empty())
                 {
+                    if retry_veto(&rendered.headers) {
+                        val["error"]["retryable"] = serde_json::Value::Bool(false);
+                    }
                     PreCommitTail::Bytes(Bytes::from(format!(
                         "data: {}\n\n",
                         serde_json::to_string(&val).unwrap_or_default()
                     )))
                 } else {
-                    self.sse_error(canonical_from_rendered(self.proto, &rendered))
+                    PreCommitTail::Bytes(rendered_sse_error(
+                        self.proto,
+                        &self.endpoint_kind,
+                        &self.user_agent,
+                        &rendered,
+                    ))
                 }
             }
             Ok(Ok(UnifiedExecutionOutcome::FallbackToNode)) => {
@@ -1108,6 +1116,49 @@ impl PreCommitErrorCtx {
     }
 }
 
+pub(super) fn retry_veto(headers: &http::HeaderMap) -> bool {
+    headers.get_all("x-should-retry").iter().any(|value| {
+        value
+            .to_str()
+            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("false"))
+    })
+}
+
+fn rendered_sse_error(
+    proto: WireProtocol,
+    kind: &InboundEndpointKind,
+    user_agent: &str,
+    rendered: &gateway_proto::wire::RenderedClientResponse,
+) -> Bytes {
+    let canonical = canonical_from_rendered(proto, rendered);
+    let encoded = gateway_upstream::encode_pre_commit_stream_error(kind, user_agent, canonical);
+    if !retry_veto(&rendered.headers) {
+        return encoded;
+    }
+    let Some((prefix, data)) = std::str::from_utf8(&encoded)
+        .ok()
+        .and_then(|s| s.split_once("data: "))
+    else {
+        return encoded;
+    };
+    let Ok(mut event) = serde_json::from_str::<serde_json::Value>(data) else {
+        return encoded;
+    };
+    let path = if event["type"] == "response.failed" {
+        "/response/error"
+    } else {
+        "/error"
+    };
+    let Some(error) = event
+        .pointer_mut(path)
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return encoded;
+    };
+    error.insert("retryable".into(), serde_json::Value::Bool(false));
+    Bytes::from(format!("{prefix}data: {event}\n\n"))
+}
+
 pub(crate) fn canonical_from_rendered(
     proto: WireProtocol,
     rendered: &gateway_proto::wire::RenderedClientResponse,
@@ -1133,7 +1184,7 @@ pub(crate) fn canonical_from_rendered(
         code: CompactString::from(code),
         message,
         status,
-        retryable: matches!(status, 429 | 502 | 503 | 504 | 529),
+        retryable: !retry_veto(&rendered.headers) && matches!(status, 429 | 502 | 503 | 504 | 529),
         is_context_length_exceeded: false,
     }
 }
@@ -1239,6 +1290,70 @@ fn committed_sse_response<A: Send + 'static, B: Send + 'static>(
 mod error_mapping_tests {
     use super::gateway_error_to_canonical;
     use gateway_upstream::GatewayError;
+
+    #[test]
+    fn submission_retry_veto_survives_keepalive_and_websocket_errors() {
+        use super::super::ws_codec::ws_rendered_error_frame;
+        use super::{InboundEndpointKind, WireProtocol, canonical_from_rendered};
+        for (status, code, proto, kind) in [
+            (
+                504,
+                "codex_submission_uncertain",
+                WireProtocol::OpenAiResponses,
+                InboundEndpointKind::OpenAiResponsesHttp,
+            ),
+            (
+                502,
+                "claude_submission_uncertain",
+                WireProtocol::Anthropic,
+                InboundEndpointKind::AnthropicMessages,
+            ),
+            (
+                502,
+                "api_direct_submission_uncertain",
+                WireProtocol::OpenAiChat,
+                InboundEndpointKind::OpenAiChatCompletions,
+            ),
+            (
+                504,
+                "siwc_submission_uncertain",
+                WireProtocol::OpenAiResponses,
+                InboundEndpointKind::OpenAiResponsesHttp,
+            ),
+        ] {
+            let mut rendered = gateway_proto::wire::error_localize::write_error_as(
+                proto,
+                &gateway_ir::CanonicalStreamError {
+                    code: code.into(),
+                    message: "Unknown submission state".into(),
+                    status,
+                    retryable: false,
+                    is_context_length_exceeded: false,
+                },
+            );
+            assert!(canonical_from_rendered(proto, &rendered).retryable);
+            assert!(ws_rendered_error_frame(&rendered)["headers"]["x-should-retry"].is_null());
+            rendered
+                .headers
+                .insert("x-should-retry", http::HeaderValue::from_static("false"));
+            assert!(!canonical_from_rendered(proto, &rendered).retryable);
+            assert_eq!(
+                ws_rendered_error_frame(&rendered)["headers"]["x-should-retry"],
+                "false"
+            );
+            let frame = super::rendered_sse_error(proto, &kind, "", &rendered);
+            let (_, data) = std::str::from_utf8(&frame)
+                .unwrap()
+                .split_once("data: ")
+                .unwrap();
+            let event: serde_json::Value = serde_json::from_str(data).unwrap();
+            let error = &event.get("response").unwrap_or(&event)["error"];
+            assert_eq!(error["retryable"], false, "{event}");
+            if proto == WireProtocol::OpenAiResponses {
+                assert_eq!(error["code"], code);
+            }
+        }
+    }
 
     #[test]
     fn gateway_error_to_canonical_splits_504_503_502() {
