@@ -5,8 +5,9 @@ mod warmup;
 
 pub use native_response::{
     NativeAnthropicMessageResult, assemble_native_anthropic_message_from_sse,
+    assemble_native_anthropic_message_from_sse_with_cipher,
     assemble_native_anthropic_message_from_sse_with_id_map, finalize_native_anthropic_json,
-    finalize_native_anthropic_json_with_id_map,
+    finalize_native_anthropic_json_with_cipher, finalize_native_anthropic_json_with_id_map,
 };
 pub use response_render::{AnthropicResponseRenderer, AnthropicStreamEncoder};
 pub use warmup::{
@@ -78,6 +79,8 @@ pub fn anthropic_signature_owner_key(raw: &str) -> Option<String> {
 }
 
 pub const FOREIGN_ANTHROPIC_SIG_OWNER: &str = "__foreign__";
+pub const REJECTED_THINKING_SIG_OWNER: &str = "__cipher_rejected__";
+pub const REJECTED_THINKING_SIG_RAW: &str = "__v2sig_rejected__";
 
 pub fn record_anthropic_signature_owner(raw_sig_or_data: &str, account_id: &str) {
     let acct = account_id.trim();

@@ -1219,6 +1219,7 @@ dependencies = [
  "vm2-slotjobs",
  "vm2-store",
  "webpki-roots 1.0.12",
+ "zeroize",
  "zstd",
 ]
 
@@ -1259,6 +1260,7 @@ name = "gateway-proto"
 version = "0.1.0"
 dependencies = [
  "aho-corasick",
+ "arc-swap",
  "base64 0.22.1",
  "bytes",
  "compact_str",
@@ -1268,6 +1270,7 @@ dependencies = [
  "memchr",
  "parking_lot",
  "regex",
+ "ring",
  "scheduler-proto",
  "serde",
  "serde_json",
@@ -1276,6 +1279,7 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]

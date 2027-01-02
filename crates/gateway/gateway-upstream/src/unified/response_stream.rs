@@ -1532,6 +1532,8 @@ pub(super) struct RawSseFastPathInput<'a> {
     /// The `claude-translation` reply side is attached: the fast path cannot inject the
     /// bilingual segments (it re-emits upstream bytes verbatim), so the IR path runs.
     pub(super) reply_translation: bool,
+    pub(super) thinking_sig_cipher:
+        Option<&'a Arc<gateway_proto::thinking_sig_cipher::ThinkingSigCipher>>,
 }
 
 pub(super) struct BuiltRawSseProcessor {
@@ -1642,7 +1644,8 @@ pub(super) fn try_build_raw_sse_processor(
         SseStreamProcessor::with_config(input.delivery_mode, transform_plan, sse_cfg, body_tx)
             .with_public_sse_fields(input.native_caller_sse)
             .with_cc_identity(input.cc_identity.cloned())
-            .with_text_path_id_map(text_path_id_map);
+            .with_text_path_id_map(text_path_id_map)
+            .with_thinking_sig_cipher(input.thinking_sig_cipher.cloned());
 
     Some(BuiltRawSseProcessor {
         delivery_mode: input.delivery_mode,

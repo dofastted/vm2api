@@ -787,6 +787,7 @@ pub struct FullReload {
     pub on_resync: ResyncCallback,
     pub reloads: Arc<AtomicU64>,
     pub hot: Option<Arc<crate::cp_wire::hot::RestoreHot>>,
+    pub plugins: Arc<crate::cp_wire::plugins::LatePlugins>,
 }
 
 #[async_trait::async_trait]
@@ -844,6 +845,10 @@ impl vm2_panel::backup::RestoreHook for FullReload {
             .cache
             .publish_invalidation(&prefixes, Some(&self.gateway_store.db))
             .await;
+        if let Some(plugins) = self.plugins.get() {
+            plugins.load_translation(false).await;
+            plugins.load_thinking_signature(true).await;
+        }
         (self.on_resync)("backup_restore");
         self.reloads.fetch_add(1, Ordering::AcqRel);
         tracing::info!("[backup-restore] full reload done");

@@ -168,6 +168,13 @@ pub struct AnthropicThinkingSignaturePool {
     pub account_ids: Arc<[String]>,
 }
 
+#[inline]
+fn is_rejected_thinking_signature(sig: &gateway_ir::VendorSignature) -> bool {
+    sig.origin_account_id.as_deref()
+        == Some(gateway_proto::wire::anthropic::REJECTED_THINKING_SIG_OWNER)
+        || sig.raw_signature == gateway_proto::wire::anthropic::REJECTED_THINKING_SIG_RAW
+}
+
 impl AnthropicThinkingSignaturePool {
     pub fn new(enabled: bool, signatures: impl IntoIterator<Item = impl AsRef<str>>) -> Self {
         Self {
@@ -259,7 +266,10 @@ impl AnthropicThinkingSignaturePool {
         sig: &gateway_ir::VendorSignature,
         ctx: &SlotContext,
     ) -> bool {
-        if sig.proto != VendorProto::Anthropic || sig.raw_signature.is_empty() {
+        if sig.proto != VendorProto::Anthropic
+            || sig.raw_signature.is_empty()
+            || is_rejected_thinking_signature(sig)
+        {
             return false;
         }
         match self.mode {
@@ -3867,7 +3877,10 @@ impl AnthropicPreSanitizer {
             || policy == ThinkingSignaturePolicy::StripAll;
 
         let is_sig_compatible = |sig: &gateway_ir::VendorSignature, is_thinking: bool| -> bool {
-            if sig.proto != VendorProto::Anthropic || sig.raw_signature.is_empty() {
+            if sig.proto != VendorProto::Anthropic
+                || sig.raw_signature.is_empty()
+                || is_rejected_thinking_signature(sig)
+            {
                 return false;
             }
             if is_thinking && preserve_replaced_thinking_sigs {
@@ -3957,18 +3970,25 @@ impl AnthropicPreSanitizer {
         let old_items = std::mem::take(draft.items_mut());
         let base_turn = old_items.first().map_or(0, |item| item.turn_index);
         let old_len = old_items.len();
-        let mut staged: Vec<(usize, FlatItem)> = Vec::with_capacity(old_len);
+        let mut staged: Vec<(usize, bool, FlatItem)> = Vec::with_capacity(old_len);
 
         for (idx, mut item) in old_items.into_iter().enumerate() {
+            let mut stripped_here = false;
+            let mut rejected_by_cipher = false;
             match &mut item.block {
                 FlatBlock::Thinking {
                     signature, sealed, ..
                 } => {
-                    let mut stripped_here = false;
                     if signature
                         .as_ref()
                         .is_some_and(|s| !is_sig_compatible(s, true))
                     {
+                        if signature
+                            .as_ref()
+                            .is_some_and(is_rejected_thinking_signature)
+                        {
+                            rejected_by_cipher = true;
+                        }
                         *signature = None;
                         stripped_here = true;
                     }
@@ -4001,7 +4021,7 @@ impl AnthropicPreSanitizer {
                 }
                 _ => {}
             }
-            staged.push((idx, item));
+            staged.push((idx, rejected_by_cipher, item));
         }
         let open_loop_thinking_broken = open_loop_stripped_turns
             .iter()
@@ -4009,7 +4029,7 @@ impl AnthropicPreSanitizer {
 
         // Anthropic rejects unsigned thinking blocks; if open-loop continuity broke, wipe open-loop thinking and disable thinking.
         let mut turn_non_thinking_counts: HashMap<u32, usize> = HashMap::new();
-        for (_, it) in &staged {
+        for (_, _, it) in &staged {
             if !matches!(it.block, FlatBlock::Thinking { .. }) {
                 *turn_non_thinking_counts.entry(it.turn_index).or_insert(0) += 1;
             }
@@ -4019,7 +4039,7 @@ impl AnthropicPreSanitizer {
         let mut kept: Vec<FlatItem> = Vec::with_capacity(staged.len());
         let mut converted_sole_turns: HashSet<u32> = HashSet::new();
 
-        for (old_idx, mut item) in staged {
+        for (old_idx, rejected_by_cipher, mut item) in staged {
             if let FlatBlock::Thinking {
                 ref text,
                 ref signature,
@@ -4038,7 +4058,8 @@ impl AnthropicPreSanitizer {
                 let unsigned_and_unsealed = signature.is_none() && sealed.is_none();
 
                 if wipe_in_open_loop
-                    || ((!is_api_direct || drop_unsigned_history) && unsigned_and_unsealed)
+                    || ((!is_api_direct || drop_unsigned_history || rejected_by_cipher)
+                        && unsigned_and_unsealed)
                 {
                     // Preserve role alternation if this Assistant turn contained only this Thinking block.
                     let has_other_blocks = turn_non_thinking_counts

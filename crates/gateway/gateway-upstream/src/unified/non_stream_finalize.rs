@@ -9,10 +9,10 @@ use super::{
     SlotContext, SseCollectionDeadline, SseEventData, StatusCode, TargetChannel,
     ToolContinuationRecord, UnifiedRawStream, UnifiedRequestContext, UnifiedUsageLogMeta, Value,
     WireProtocol, advisor_usage_from_iterations_json, append_collected_blocks_to_items,
-    apply_persona_hide_to_flat_usage, assemble_native_anthropic_message_from_sse_with_id_map,
+    apply_persona_hide_to_flat_usage, assemble_native_anthropic_message_from_sse_with_cipher,
     build_client_response_renderer, collect_response_custom_call_ids,
     collect_response_namespaced_tools, finalize_gemini_tool_continuation,
-    finalize_native_anthropic_json_with_id_map, flat_stop_reason_to_log,
+    finalize_native_anthropic_json_with_cipher, flat_stop_reason_to_log,
     hide_persona_usage_in_place, is_valid_gemini_conversation_id, json,
     mask_persona_response_message_in_place, mask_persona_response_text, new_upstream_sse_framer,
     observe_sse_billing_frame, record_session_last_message_id, refusal_recovery_grace,
@@ -26,6 +26,8 @@ pub(super) struct NativeAnthropicRestoreCtx<'a> {
     pub(super) tool_id_restore: &'a BTreeMap<String, String>,
     pub(super) tool_name_restore: &'a BTreeMap<String, String>,
     pub(super) text_path_restore: Option<&'a gateway_ir::AttemptIdMap>,
+    pub(super) thinking_sig_cipher:
+        Option<&'a gateway_proto::thinking_sig_cipher::ThinkingSigCipher>,
 }
 
 pub(super) async fn collect_native_anthropic_non_stream(
@@ -42,6 +44,7 @@ pub(super) async fn collect_native_anthropic_non_stream(
         tool_id_restore,
         tool_name_restore,
         text_path_restore,
+        thinking_sig_cipher,
     } = restore;
     if !upstream_is_sse {
         match tokio::time::timeout_at(
@@ -54,13 +57,14 @@ pub(super) async fn collect_native_anthropic_non_stream(
                 if let Ok(body) = serde_json::from_slice::<Value>(&bytes) {
                     diagnostics.observe_body(&body);
                 }
-                finalize_native_anthropic_json_with_id_map(
+                finalize_native_anthropic_json_with_cipher(
                     &bytes,
                     Some(account_id),
                     effective_tool_id_seed,
                     (!tool_id_restore.is_empty()).then_some(tool_id_restore),
                     (!tool_name_restore.is_empty()).then_some(tool_name_restore),
                     text_path_restore,
+                    thinking_sig_cipher,
                 )
             }
             Ok(Err(e)) => Err(CanonicalStreamError {
@@ -144,13 +148,14 @@ pub(super) async fn collect_native_anthropic_non_stream(
                 diagnostics.observe_frame(name.as_deref(), &data);
                 frames.push((name, data));
             }
-            assemble_native_anthropic_message_from_sse_with_id_map(
+            assemble_native_anthropic_message_from_sse_with_cipher(
                 &frames,
                 Some(account_id),
                 effective_tool_id_seed,
                 (!tool_id_restore.is_empty()).then_some(tool_id_restore),
                 (!tool_name_restore.is_empty()).then_some(tool_name_restore),
                 text_path_restore,
+                thinking_sig_cipher,
             )
         }
     }
@@ -726,6 +731,7 @@ impl FailoverRunner {
                 service_tier: up_service_tier.as_deref(),
                 custom_tool_names: &custom_tool_names,
                 namespaced_tools: &namespaced_tools,
+                thinking_sig_cipher: self.thinking_sig_cipher(),
                 ..ClientWireOptions::default()
             },
         )

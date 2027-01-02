@@ -2093,6 +2093,7 @@ impl FailoverRunner {
         redaction_enabled: bool,
         reply_injection: &mut Option<std::sync::Arc<dyn crate::prompt_translation::ReplyInjection>>,
         reply_filter: Option<crate::prompt_translation::OwnedFilter>,
+        record_inbound_sig_stats: bool,
     ) -> Result<Arc<NormalizedFlatRequest>, Step2NormalizeAbort> {
         let mut parsed = parsed_inbound
             .parse_owned(headers)
@@ -2104,6 +2105,16 @@ impl FailoverRunner {
             .expand_if(&mut parsed, |metadata| Some(metadata) == previous_metadata)
         {
             parsed.after_parse();
+        }
+        if parsed.facts.inbound_proto == WireProtocol::Anthropic
+            && let Some(cipher) = self.thinking_sig_cipher()
+            && cipher.is_enabled()
+        {
+            decrypt_inbound_anthropic_signatures(
+                &mut parsed,
+                cipher.as_ref(),
+                record_inbound_sig_stats,
+            );
         }
         if matches!(
             target_channel,
@@ -2533,4 +2544,192 @@ pub(super) fn request_contains_input_audio(body: &Value, protocol: WireProtocol)
                     .is_some_and(|parts| parts.iter().any(audio)))
         })
     })
+}
+
+fn mark_sig_untrusted(block: &mut gateway_ir::FlatBlock, readonly_protected: &mut bool) {
+    match block {
+        gateway_ir::FlatBlock::Thinking {
+            signature: Some(sig),
+            ..
+        } => {
+            sig.proto = gateway_ir::VendorProto::Anthropic;
+            sig.origin_account_id = Some(CompactString::const_new(
+                gateway_proto::wire::anthropic::REJECTED_THINKING_SIG_OWNER,
+            ));
+            sig.raw_signature =
+                gateway_proto::wire::anthropic::REJECTED_THINKING_SIG_RAW.to_owned();
+        }
+        gateway_ir::FlatBlock::Text { signature, .. }
+        | gateway_ir::FlatBlock::ToolCall { signature, .. } => {
+            *signature = None;
+            *readonly_protected = block.has_readonly_asset();
+        }
+        _ => {}
+    }
+}
+
+fn decrypt_inbound_anthropic_signatures(
+    parsed: &mut NormalizedFlatRequest,
+    cipher: &gateway_proto::thinking_sig_cipher::ThinkingSigCipher,
+    record_stats: bool,
+) {
+    let strip_unencrypted = cipher.strip_unencrypted_inbound();
+    let mut thinking_blocks = 0u64;
+    let mut encrypted_sigs = 0u64;
+    let mut plaintext_sigs = 0u64;
+
+    for item in &mut parsed.items {
+        let is_opaque = matches!(
+            &item.block,
+            gateway_ir::FlatBlock::Thinking {
+                sealed: Some(gateway_ir::SealedBlob::Opaque { .. }),
+                ..
+            }
+        );
+        if matches!(&item.block, gateway_ir::FlatBlock::Thinking { .. }) && !is_opaque {
+            thinking_blocks = thinking_blocks.saturating_add(1);
+        }
+
+        // Defensively unwrap or strip any `v2sig1.` value inside Anthropic opaque payloads.
+        if let gateway_ir::FlatBlock::Thinking {
+            sealed:
+                Some(gateway_ir::SealedBlob::Opaque {
+                    proto: gateway_ir::VendorProto::Anthropic,
+                    payload,
+                }),
+            ..
+        } = &mut item.block
+        {
+            if let Some(obj) = payload.as_object_mut()
+                && let Some(sig_str) = obj
+                    .get("signature")
+                    .and_then(Value::as_str)
+                    .filter(|s| {
+                        gateway_proto::thinking_sig_cipher::ThinkingSigCipher::is_envelope(s)
+                    })
+                    .map(str::to_owned)
+            {
+                if record_stats {
+                    encrypted_sigs = encrypted_sigs.saturating_add(1);
+                }
+                match cipher.decrypt_inbound(&sig_str) {
+                    Ok(dec) => {
+                        obj.insert("signature".to_owned(), Value::String(dec.raw_signature));
+                    }
+                    Err(_) => {
+                        obj.remove("signature");
+                    }
+                }
+            }
+            continue;
+        }
+
+        let sig_action = match &item.block {
+            gateway_ir::FlatBlock::Thinking {
+                signature: Some(sig),
+                ..
+            }
+            | gateway_ir::FlatBlock::Text {
+                signature: Some(sig),
+                ..
+            }
+            | gateway_ir::FlatBlock::ToolCall {
+                signature: Some(sig),
+                ..
+            } if !sig.raw_signature.is_empty() => {
+                if gateway_proto::thinking_sig_cipher::ThinkingSigCipher::is_envelope(
+                    &sig.raw_signature,
+                ) {
+                    Some((true, sig.raw_signature.clone()))
+                } else {
+                    Some((false, String::new()))
+                }
+            }
+            _ => None,
+        };
+        let Some((is_env, env_str)) = sig_action else {
+            continue;
+        };
+        if is_env {
+            if record_stats {
+                encrypted_sigs = encrypted_sigs.saturating_add(1);
+            }
+            match cipher.decrypt_inbound(&env_str) {
+                Ok(dec) => {
+                    let restored_owner = match dec.proto {
+                        gateway_ir::VendorProto::Gemini => {
+                            let existing =
+                                gateway_proto::wire::gemini::lookup_gemini_signature_owner(
+                                    &dec.raw_signature,
+                                );
+                            if existing.is_none()
+                                && let Some(ref acct) = dec.origin_account_id
+                            {
+                                gateway_proto::wire::gemini::record_gemini_signature_owner(
+                                    &dec.raw_signature,
+                                    acct.as_str(),
+                                );
+                            }
+                            dec.origin_account_id.clone().or(existing)
+                        }
+                        _ => {
+                            let existing =
+                                gateway_proto::wire::anthropic::lookup_anthropic_signature_owner(
+                                    &dec.raw_signature,
+                                );
+                            if existing.as_deref()
+                                == Some(gateway_proto::wire::anthropic::FOREIGN_ANTHROPIC_SIG_OWNER)
+                            {
+                                existing
+                            } else {
+                                if existing.is_none()
+                                    && let Some(ref acct) = dec.origin_account_id
+                                {
+                                    gateway_proto::wire::anthropic::record_anthropic_signature_owner(
+                                        &dec.raw_signature,
+                                        acct.as_str(),
+                                    );
+                                }
+                                dec.origin_account_id.clone().or(existing)
+                            }
+                        }
+                    };
+                    match &mut item.block {
+                        gateway_ir::FlatBlock::Thinking {
+                            signature: Some(sig),
+                            ..
+                        }
+                        | gateway_ir::FlatBlock::Text {
+                            signature: Some(sig),
+                            ..
+                        }
+                        | gateway_ir::FlatBlock::ToolCall {
+                            signature: Some(sig),
+                            ..
+                        } => {
+                            sig.proto = dec.proto;
+                            sig.origin_account_id = restored_owner;
+                            sig.raw_signature = dec.raw_signature;
+                        }
+                        _ => {}
+                    }
+                }
+                Err(_) => {
+                    mark_sig_untrusted(&mut item.block, &mut item.readonly_protected);
+                }
+            }
+        } else {
+            if record_stats {
+                plaintext_sigs = plaintext_sigs.saturating_add(1);
+                cipher.record_plaintext_disposition(strip_unencrypted);
+            }
+            if strip_unencrypted {
+                mark_sig_untrusted(&mut item.block, &mut item.readonly_protected);
+            }
+        }
+    }
+
+    if record_stats {
+        cipher.record_inbound_scan(thinking_blocks, encrypted_sigs, plaintext_sigs);
+    }
 }

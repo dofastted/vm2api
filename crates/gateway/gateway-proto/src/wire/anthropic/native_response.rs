@@ -239,7 +239,8 @@ fn restore_text_paths_in_message(msg: &mut Value, id_map: &gateway_ir::AttemptId
     changed
 }
 
-fn build_native_message_result(
+#[allow(clippy::too_many_arguments)]
+fn build_native_message_result_with_cipher(
     mut message: Value,
     raw_bytes_if_unchanged: Option<&[u8]>,
     origin_account_id: Option<&str>,
@@ -247,6 +248,7 @@ fn build_native_message_result(
     tool_id_restore: Option<&std::collections::BTreeMap<String, String>>,
     tool_name_restore: Option<&std::collections::BTreeMap<String, String>>,
     text_path_restore: Option<&gateway_ir::AttemptIdMap>,
+    thinking_sig_cipher: Option<&crate::thinking_sig_cipher::ThinkingSigCipher>,
 ) -> Result<NativeAnthropicMessageResult, CanonicalStreamError> {
     if message.get("type").and_then(Value::as_str) == Some("error") {
         let err_obj = message
@@ -292,6 +294,41 @@ fn build_native_message_result(
     }
 
     record_message_signature_owners(&message, origin_account_id);
+
+    if let Some(cipher) = thinking_sig_cipher.filter(|c| c.is_enabled())
+        && let Some(arr) = message.get_mut("content").and_then(Value::as_array_mut)
+    {
+        let mut recorded_response = false;
+        for blk in arr.iter_mut() {
+            let Some(obj) = blk.as_object_mut() else {
+                continue;
+            };
+            match obj.get("type").and_then(Value::as_str) {
+                Some("thinking") => {
+                    cipher.record_outbound_thinking_block(&mut recorded_response);
+                    if let Some(raw_sig) = obj
+                        .get("signature")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                    {
+                        let enc = cipher.encrypt_outbound(
+                            &raw_sig,
+                            gateway_ir::VendorProto::Anthropic,
+                            origin_account_id,
+                            false,
+                        );
+                        obj.insert("signature".to_owned(), Value::String(enc));
+                        modified = true;
+                    }
+                }
+                Some("redacted_thinking") => {
+                    cipher.record_outbound_redacted_thinking_block();
+                }
+                _ => {}
+            }
+        }
+    }
 
     let usage_obj = message.get("usage").and_then(Value::as_object);
     let usage = usage_obj
@@ -389,6 +426,26 @@ pub fn finalize_native_anthropic_json_with_id_map(
     tool_name_restore: Option<&std::collections::BTreeMap<String, String>>,
     text_path_restore: Option<&gateway_ir::AttemptIdMap>,
 ) -> Result<NativeAnthropicMessageResult, CanonicalStreamError> {
+    finalize_native_anthropic_json_with_cipher(
+        raw_bytes,
+        origin_account_id,
+        tool_id_seed,
+        tool_id_restore,
+        tool_name_restore,
+        text_path_restore,
+        None,
+    )
+}
+
+pub fn finalize_native_anthropic_json_with_cipher(
+    raw_bytes: &[u8],
+    origin_account_id: Option<&str>,
+    tool_id_seed: Option<&str>,
+    tool_id_restore: Option<&std::collections::BTreeMap<String, String>>,
+    tool_name_restore: Option<&std::collections::BTreeMap<String, String>>,
+    text_path_restore: Option<&gateway_ir::AttemptIdMap>,
+    thinking_sig_cipher: Option<&crate::thinking_sig_cipher::ThinkingSigCipher>,
+) -> Result<NativeAnthropicMessageResult, CanonicalStreamError> {
     let message: Value = serde_json::from_slice(raw_bytes).map_err(|e| CanonicalStreamError {
         code: CompactString::const_new("upstream_decode_error"),
         message: format!("invalid upstream Anthropic JSON: {e}"),
@@ -405,7 +462,7 @@ pub fn finalize_native_anthropic_json_with_id_map(
             is_context_length_exceeded: false,
         });
     }
-    build_native_message_result(
+    build_native_message_result_with_cipher(
         message,
         Some(raw_bytes),
         origin_account_id,
@@ -413,6 +470,7 @@ pub fn finalize_native_anthropic_json_with_id_map(
         tool_id_restore,
         tool_name_restore,
         text_path_restore,
+        thinking_sig_cipher,
     )
 }
 
@@ -448,6 +506,26 @@ pub fn assemble_native_anthropic_message_from_sse_with_id_map(
     tool_id_restore: Option<&std::collections::BTreeMap<String, String>>,
     tool_name_restore: Option<&std::collections::BTreeMap<String, String>>,
     text_path_restore: Option<&gateway_ir::AttemptIdMap>,
+) -> Result<NativeAnthropicMessageResult, CanonicalStreamError> {
+    assemble_native_anthropic_message_from_sse_with_cipher(
+        frames,
+        origin_account_id,
+        tool_id_seed,
+        tool_id_restore,
+        tool_name_restore,
+        text_path_restore,
+        None,
+    )
+}
+
+pub fn assemble_native_anthropic_message_from_sse_with_cipher(
+    frames: &[(Option<String>, String)],
+    origin_account_id: Option<&str>,
+    tool_id_seed: Option<&str>,
+    tool_id_restore: Option<&std::collections::BTreeMap<String, String>>,
+    tool_name_restore: Option<&std::collections::BTreeMap<String, String>>,
+    text_path_restore: Option<&gateway_ir::AttemptIdMap>,
+    thinking_sig_cipher: Option<&crate::thinking_sig_cipher::ThinkingSigCipher>,
 ) -> Result<NativeAnthropicMessageResult, CanonicalStreamError> {
     let mut message: Option<Map<String, Value>> = None;
     let mut blocks: std::collections::BTreeMap<usize, Value> = std::collections::BTreeMap::new();
@@ -718,7 +796,7 @@ pub fn assemble_native_anthropic_message_from_sse_with_id_map(
     let content_vec: Vec<Value> = blocks.into_values().collect();
     msg_map.insert("content".to_owned(), Value::Array(content_vec));
 
-    build_native_message_result(
+    build_native_message_result_with_cipher(
         Value::Object(msg_map),
         None,
         origin_account_id,
@@ -726,6 +804,7 @@ pub fn assemble_native_anthropic_message_from_sse_with_id_map(
         tool_id_restore,
         tool_name_restore,
         text_path_restore,
+        thinking_sig_cipher,
     )
 }
 
@@ -756,9 +835,17 @@ mod tests {
             "usage": {"input_tokens": 1, "output_tokens": 1}
         });
 
-        let result =
-            build_native_message_result(upstream, None, None, None, None, None, Some(&id_map))
-                .expect("native response should restore");
+        let result = build_native_message_result_with_cipher(
+            upstream,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&id_map),
+            None,
+        )
+        .expect("native response should restore");
         let body: Value = serde_json::from_slice(&result.body_bytes).expect("valid response JSON");
         let restored = body["content"][0]["text"].as_str().expect("text block");
         assert_eq!(
@@ -808,9 +895,17 @@ mod tests {
             "usage": {"input_tokens": 1, "output_tokens": 1}
         });
 
-        let result =
-            build_native_message_result(upstream, None, None, None, None, None, Some(&id_map))
-                .expect("native response should restore");
+        let result = build_native_message_result_with_cipher(
+            upstream,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&id_map),
+            None,
+        )
+        .expect("native response should restore");
         let body: Value = serde_json::from_slice(&result.body_bytes).expect("valid response JSON");
         let embedded = body["content"][0]["text"]
             .as_str()

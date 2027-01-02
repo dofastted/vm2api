@@ -41,6 +41,8 @@ fn is_anthropic_citation(value: &Value) -> bool {
 pub struct AnthropicStreamEncoder {
     ids: ResponseIds,
     cc_echo: Option<crate::cc_identity::CcMessageEcho>,
+    thinking_sig_cipher: Option<std::sync::Arc<crate::thinking_sig_cipher::ThinkingSigCipher>>,
+    recorded_thinking_response: bool,
     use_noop_delta_keepalive: bool,
     message_id: String,
     model: String,
@@ -130,6 +132,29 @@ impl AnthropicStreamEncoder {
     pub fn with_cc_echo(mut self, echo: crate::cc_identity::CcMessageEcho) -> Self {
         self.cc_echo = Some(echo);
         self
+    }
+
+    pub fn with_thinking_sig_cipher(
+        mut self,
+        cipher: Option<std::sync::Arc<crate::thinking_sig_cipher::ThinkingSigCipher>>,
+    ) -> Self {
+        self.thinking_sig_cipher = cipher;
+        self
+    }
+
+    fn encrypt_wire_sig(
+        &self,
+        raw_sig: &str,
+        proto: VendorProto,
+        origin_account_id: Option<&str>,
+    ) -> String {
+        if let Some(ref cipher) = self.thinking_sig_cipher
+            && cipher.is_enabled()
+        {
+            cipher.encrypt_outbound(raw_sig, proto, origin_account_id, true)
+        } else {
+            raw_sig.to_owned()
+        }
     }
 
     pub fn with_user_agent(mut self, user_agent: &str) -> Self {
@@ -259,10 +284,15 @@ impl AnthropicStreamEncoder {
         self.next_client_index += 1;
 
         let content_block = match kind {
-            AnthropicBlockKind::Thinking => json!({
-                "type": "thinking",
-                "thinking": "",
-            }),
+            AnthropicBlockKind::Thinking => {
+                if let Some(ref cipher) = self.thinking_sig_cipher {
+                    cipher.record_outbound_thinking_block(&mut self.recorded_thinking_response);
+                }
+                json!({
+                    "type": "thinking",
+                    "thinking": "",
+                })
+            }
             AnthropicBlockKind::Text => {
                 self.has_text_block = true;
                 json!({
@@ -294,9 +324,19 @@ impl AnthropicStreamEncoder {
         c_idx
     }
 
-    fn emit_signed_thinking_block(&mut self, out: &mut BytesMut, sig: &str) {
+    fn emit_signed_thinking_block(
+        &mut self,
+        out: &mut BytesMut,
+        sig: &str,
+        proto: VendorProto,
+        origin_account_id: Option<&str>,
+    ) {
         self.ensure_message_start(out);
         self.close_open_blocks(out, false);
+        if let Some(ref cipher) = self.thinking_sig_cipher {
+            cipher.record_outbound_thinking_block(&mut self.recorded_thinking_response);
+        }
+        let wire_sig = self.encrypt_wire_sig(sig, proto, origin_account_id);
         let c_idx = self.next_client_index;
         self.next_client_index += 1;
         write_named_sse(
@@ -319,7 +359,7 @@ impl AnthropicStreamEncoder {
                 "index": c_idx,
                 "delta": {
                     "type": "signature_delta",
-                    "signature": sig,
+                    "signature": wire_sig,
                 }
             }),
         );
@@ -357,6 +397,11 @@ impl AnthropicStreamEncoder {
             }
             self.emitted_any_thinking_signature = true;
             self.pending_gemini_thought_signature = None;
+            let wire_sig = self.encrypt_wire_sig(
+                &sig.raw_signature,
+                sig.proto,
+                sig.origin_account_id.as_deref(),
+            );
             write_named_sse(
                 out,
                 "content_block_delta",
@@ -365,13 +410,18 @@ impl AnthropicStreamEncoder {
                     "index": c_idx,
                     "delta": {
                         "type": "signature_delta",
-                        "signature": sig.raw_signature,
+                        "signature": wire_sig,
                     }
                 }),
             );
         } else if allow_synthetic_block {
             self.pending_gemini_thought_signature = None;
-            self.emit_signed_thinking_block(out, &sig.raw_signature);
+            self.emit_signed_thinking_block(
+                out,
+                &sig.raw_signature,
+                sig.proto,
+                sig.origin_account_id.as_deref(),
+            );
         } else {
             self.pending_gemini_thought_signature = Some(sig.clone());
         }
@@ -468,6 +518,11 @@ impl ClientStreamEncoder for AnthropicStreamEncoder {
                 }
                 self.emitted_any_thinking_signature = true;
                 self.pending_gemini_thought_signature = None;
+                let wire_sig = self.encrypt_wire_sig(
+                    &signature.raw_signature,
+                    signature.proto,
+                    signature.origin_account_id.as_deref(),
+                );
                 write_named_sse(
                     out,
                     "content_block_delta",
@@ -476,7 +531,7 @@ impl ClientStreamEncoder for AnthropicStreamEncoder {
                         "index": c_idx,
                         "delta": {
                             "type": "signature_delta",
-                            "signature": signature.raw_signature,
+                            "signature": wire_sig,
                         }
                     }),
                 );
@@ -489,6 +544,9 @@ impl ClientStreamEncoder for AnthropicStreamEncoder {
                     } => {
                         if let Some(ref acct) = origin_account_id {
                             record_anthropic_signature_owner(&data, acct);
+                        }
+                        if let Some(ref cipher) = self.thinking_sig_cipher {
+                            cipher.record_outbound_redacted_thinking_block();
                         }
                         self.ensure_message_start(out);
                         self.close_open_blocks(out, false);
@@ -1030,6 +1088,17 @@ impl AnthropicResponseRenderer {
         response: &CollectedFlatResponse,
         service_tier: Option<&str>,
     ) -> Result<RenderedClientResponse, WireError> {
+        self.render_with_options(response, service_tier, None)
+    }
+
+    pub fn render_with_options(
+        &self,
+        response: &CollectedFlatResponse,
+        service_tier: Option<&str>,
+        thinking_sig_cipher: Option<&crate::thinking_sig_cipher::ThinkingSigCipher>,
+    ) -> Result<RenderedClientResponse, WireError> {
+        let cipher = thinking_sig_cipher.filter(|c| c.is_enabled());
+        let mut recorded_thinking_response = false;
         let ids = ResponseIds::default();
         let id = if response.message_id.trim().is_empty() {
             ids.synth("msg_", 0)
@@ -1044,7 +1113,7 @@ impl AnthropicResponseRenderer {
         let mut has_thinking_content = false;
         let mut has_text_output = false;
         let mut emitted_thinking_sig = false;
-        let mut fallback_gemini_sig: Option<&str> = None;
+        let mut fallback_gemini_sig: Option<(VendorProto, Option<&str>, &str)> = None;
 
         for (idx, block) in response.blocks.iter().enumerate() {
             match block {
@@ -1061,6 +1130,9 @@ impl AnthropicResponseRenderer {
                             } => {
                                 if let Some(acct) = origin_account_id {
                                     record_anthropic_signature_owner(data, acct);
+                                }
+                                if let Some(c) = cipher {
+                                    c.record_outbound_redacted_thinking_block();
                                 }
                                 content.push(json!({
                                     "type": "redacted_thinking",
@@ -1105,9 +1177,7 @@ impl AnthropicResponseRenderer {
                                 }
                                 | FlatBlock::Text {
                                     signature: Some(s), ..
-                                } if is_real_gemini_thought_signature(s) => {
-                                    Some(s.raw_signature.as_str())
-                                }
+                                } if is_real_gemini_thought_signature(s) => Some(s),
                                 FlatBlock::Thinking {
                                     text,
                                     signature: Some(s),
@@ -1115,17 +1185,16 @@ impl AnthropicResponseRenderer {
                                 } if text.as_deref().unwrap_or("").is_empty()
                                     && is_real_gemini_thought_signature(s) =>
                                 {
-                                    Some(s.raw_signature.as_str())
+                                    Some(s)
                                 }
                                 _ => None,
                             })
                     };
-                    let sig_str = signature
+                    let active_sig = signature
                         .as_ref()
-                        .map(|s| s.raw_signature.as_str())
-                        .filter(|s| !s.is_empty())
-                        .or(lookahead_sig)
-                        .unwrap_or("");
+                        .filter(|s| !s.raw_signature.is_empty())
+                        .or(lookahead_sig);
+                    let sig_str = active_sig.map(|s| s.raw_signature.as_str()).unwrap_or("");
                     if thought_str.is_empty() && sig_str.is_empty() {
                         continue;
                     }
@@ -1139,9 +1208,17 @@ impl AnthropicResponseRenderer {
                             .as_ref()
                             .filter(|s| is_real_gemini_thought_signature(s))
                         {
-                            fallback_gemini_sig.get_or_insert(sig.raw_signature.as_str());
+                            fallback_gemini_sig.get_or_insert((
+                                sig.proto,
+                                sig.origin_account_id.as_deref(),
+                                sig.raw_signature.as_str(),
+                            ));
                         } else if let Some(sig) = lookahead_sig {
-                            fallback_gemini_sig.get_or_insert(sig);
+                            fallback_gemini_sig.get_or_insert((
+                                sig.proto,
+                                sig.origin_account_id.as_deref(),
+                                sig.raw_signature.as_str(),
+                            ));
                         }
                         continue;
                     }
@@ -1151,10 +1228,22 @@ impl AnthropicResponseRenderer {
                     if !sig_str.is_empty() {
                         emitted_thinking_sig = true;
                     }
+                    if let Some(c) = cipher {
+                        c.record_outbound_thinking_block(&mut recorded_thinking_response);
+                    }
+                    let wire_sig = match (cipher, active_sig) {
+                        (Some(c), Some(sig)) => c.encrypt_outbound(
+                            &sig.raw_signature,
+                            sig.proto,
+                            sig.origin_account_id.as_deref(),
+                            false,
+                        ),
+                        _ => sig_str.to_owned(),
+                    };
                     content.push(json!({
                         "type": "thinking",
                         "thinking": thought_str,
-                        "signature": sig_str,
+                        "signature": wire_sig,
                     }));
                 }
                 FlatBlock::Text {
@@ -1162,7 +1251,11 @@ impl AnthropicResponseRenderer {
                 } => {
                     if let Some(sig) = signature.as_ref() {
                         if is_real_gemini_thought_signature(sig) {
-                            fallback_gemini_sig.get_or_insert(sig.raw_signature.as_str());
+                            fallback_gemini_sig.get_or_insert((
+                                sig.proto,
+                                sig.origin_account_id.as_deref(),
+                                sig.raw_signature.as_str(),
+                            ));
                         }
                     }
                     if !text.is_empty() {
@@ -1195,7 +1288,11 @@ impl AnthropicResponseRenderer {
                     }
                     if let Some(sig) = signature.as_ref() {
                         if is_real_gemini_thought_signature(sig) {
-                            fallback_gemini_sig.get_or_insert(sig.raw_signature.as_str());
+                            fallback_gemini_sig.get_or_insert((
+                                sig.proto,
+                                sig.origin_account_id.as_deref(),
+                                sig.raw_signature.as_str(),
+                            ));
                         }
                     }
                     has_tool_use = true;
@@ -1271,13 +1368,20 @@ impl AnthropicResponseRenderer {
         }
 
         if !emitted_thinking_sig && (has_tool_use || has_thinking_content) {
-            if let Some(sig) = fallback_gemini_sig {
+            if let Some((proto, acct, sig)) = fallback_gemini_sig {
+                if let Some(c) = cipher {
+                    c.record_outbound_thinking_block(&mut recorded_thinking_response);
+                }
+                let wire_sig = match cipher {
+                    Some(c) => c.encrypt_outbound(sig, proto, acct, false),
+                    None => sig.to_owned(),
+                };
                 content.insert(
                     0,
                     json!({
                         "type": "thinking",
                         "thinking": "",
-                        "signature": sig,
+                        "signature": wire_sig,
                     }),
                 );
             }

@@ -9,6 +9,8 @@ import type {
   DubiasRunResponse,
   PluginRunResponse,
   ProbeAudioKind,
+  ThinkingSignaturePlugin,
+  ThinkingSignatureSelfTestReport,
 } from '@/types/panel-plugins'
 import { api } from '@/lib/api'
 
@@ -168,6 +170,35 @@ export function runDubiasPlugin(vmId?: string, onlyUntested = false) {
     body: JSON.stringify(
       vmId ? { vm_id: vmId } : onlyUntested ? { only_untested: true } : {}
     ),
+  })
+}
+
+export type ThinkingSignatureUpdatePayload = {
+  enabled?: boolean
+  strip_unencrypted_inbound?: boolean
+  config?: { strip_unencrypted_inbound?: boolean }
+  action?: 'generate_key' | 'rotate_key' | 'prune_retired_keys'
+}
+
+export function updateThinkingSignaturePlugin(
+  payload: ThinkingSignatureUpdatePayload
+) {
+  return api<ThinkingSignaturePlugin>(
+    '/api/panel/plugins/anthropic-thinking-signature',
+    {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }
+  )
+}
+
+export function runThinkingSignatureSelfTest() {
+  return api<{
+    plugin_id: string
+    report: ThinkingSignatureSelfTestReport
+  }>('/api/panel/plugins/anthropic-thinking-signature/run', {
+    method: 'POST',
+    body: JSON.stringify({}),
   })
 }
 
