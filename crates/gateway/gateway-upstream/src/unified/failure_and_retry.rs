@@ -804,6 +804,7 @@ impl AttemptCooldownScope {
 #[derive(Clone, Debug, Default)]
 pub(super) struct AttemptDiagnostics {
     pub(super) anthropic_retry_veto: Option<bool>,
+    pub(super) handoff_retry_veto: Option<bool>,
     pub(super) refusal_details: Option<Value>,
     pub(super) cooldown_scope: Option<AttemptCooldownScope>,
     pub(super) cc_echo_headers: CcEchoHeaders,
@@ -856,6 +857,10 @@ impl AttemptDiagnostics {
     }
 
     pub(super) fn observe_provider(&mut self, provider: &Value) {
+        if provider["error"].is_object() {
+            *self.handoff_retry_veto.get_or_insert(false) |=
+                gateway_proto::anthropic_retry_veto(provider);
+        }
         let id = |key: &str| {
             provider
                 .get(key)
@@ -1020,8 +1025,8 @@ impl AttemptDiagnostics {
             ))
             && let Ok(body) = serde_json::from_str::<Value>(data)
         {
+            let kind = if unnamed { body["type"].as_str() } else { name };
             if let Some(veto) = &mut self.anthropic_retry_veto {
-                let kind = if unnamed { body["type"].as_str() } else { name };
                 *veto |= match kind {
                     Some("error") => gateway_proto::anthropic_retry_veto(&body),
                     Some("response_headers") => {
@@ -1030,11 +1035,11 @@ impl AttemptDiagnostics {
                     _ => false,
                 };
             }
+            if kind == Some("kin_provider_result") {
+                self.observe_provider(&body);
+            }
             if unnamed {
                 return;
-            }
-            if name == Some("kin_provider_result") {
-                self.observe_provider(&body);
             }
             if let Some(headers) = body.get("headers") {
                 if name == Some("response_headers")
@@ -1114,7 +1119,7 @@ impl RawAttemptTelemetry {
         let Some((name, data)) = parse_sse_frame_event(&self.frame) else {
             return;
         };
-        if name.is_some() {
+        if name.is_some() || data.contains("\"kin_provider_result\"") {
             diagnostics.observe_frame(name.as_deref(), &data);
         }
         if self.observed_tool_use_ids.len() < 64

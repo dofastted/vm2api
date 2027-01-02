@@ -2739,6 +2739,17 @@ impl FailoverRunner {
                 };
                 let guard_stream_failure = |pending: PendingAttemptFailure| {
                     if matches!(
+                        pending.error_class,
+                        ErrorClass::RateLimit429
+                            | ErrorClass::QuotaExhausted
+                            | ErrorClass::Overloaded529
+                            | ErrorClass::KernelBusy
+                            | ErrorClass::AuthError
+                            | ErrorClass::PermanentBan
+                    ) {
+                        return pending;
+                    }
+                    if matches!(
                         pending.canonical.code.as_str(),
                         "upstream_timeout"
                             | "upstream_precommit_disconnect"
@@ -6312,15 +6323,20 @@ impl FailoverRunner {
                                         || (delivery_mode == SseMode::Verified
                                             && !outcome.terminal_verified)
                                     {
+                                        telemetry.finish(&mut diagnostics);
                                         let ec =
                                             outcome.error_class.unwrap_or(ErrorClass::Server5xx);
                                         pre_commit_sse_err = Some(PreCommitSseError {
                                             error_class: ec,
                                             retryable: false,
-                                            retry_veto: false,
-                                            error_type: CompactString::const_new(
-                                                "upstream_stream_error",
-                                            ),
+                                            retry_veto: submission.in_flight()
+                                                && self.config().native_handoff_v1
+                                                && diagnostics.handoff_retry_veto != Some(false),
+                                            error_type: CompactString::const_new(if outcome.error_class.is_some() {
+                                                "upstream_stream_error"
+                                            } else {
+                                                "upstream_empty_stream"
+                                            }),
                                             message: "Upstream stream failed before first substantive event".to_owned(),
                                             status: match ec {
                                                 ErrorClass::RateLimit429
