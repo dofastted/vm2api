@@ -244,6 +244,21 @@ pub(super) struct PendingAttemptFailure {
 }
 
 impl PendingAttemptFailure {
+    pub(super) fn with_uncertain_submission(mut self, channel: TargetChannel) -> Self {
+        self.canonical.code = match channel {
+            TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm => {
+                "claude_submission_uncertain"
+            }
+            TargetChannel::ApiDirect(_) => "api_direct_submission_uncertain",
+            TargetChannel::Siwc => "siwc_submission_uncertain",
+            _ => return self,
+        }
+        .into();
+        self.canonical.message =
+            "请求可能已经在上游运行，无法确认已停止，请勿自动重试。".to_owned();
+        self.with_retry_veto(true)
+    }
+
     /// Apply last so quota/auth classification cannot re-enable replay.
     pub(super) fn with_retry_veto(mut self, veto: bool) -> Self {
         if veto {
@@ -1713,7 +1728,15 @@ pub(super) fn render_pending_terminal_response(
     panel_diagnostics: bool,
     is_pinned_diagnostic: bool,
 ) -> RenderedClientResponse {
-    if pending.canonical.code == "codex_submission_uncertain" && !pending.canonical.retryable {
+    if !pending.canonical.retryable
+        && matches!(
+            pending.canonical.code.as_str(),
+            "codex_submission_uncertain"
+                | "claude_submission_uncertain"
+                | "api_direct_submission_uncertain"
+                | "siwc_submission_uncertain"
+        )
+    {
         return with_no_retry_header(write_error_as(inbound_proto, &pending.canonical));
     }
     // Only the kernel classifier sets this signature; model text discussing policy must not trigger it.

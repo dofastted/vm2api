@@ -436,35 +436,37 @@ impl FailoverRunner {
         fb_timeout: Duration,
         idle_timeout: Duration,
         selected_sub_key: Option<&SelectedSubKey>,
+        submission: &mut crate::error::SubmissionState,
     ) -> Result<crate::api_direct::ApiDirectResponse, crate::error::UpstreamStreamError> {
-        if let Some(sub_key) = selected_sub_key {
-            self.api_direct_client()
-                .dispatch_typed_http_with_selected_key(
-                    ep,
-                    endpoint_path,
-                    upstream_model,
-                    body_bytes,
-                    headers,
-                    self.config().tls_mode,
-                    fb_timeout,
-                    idle_timeout,
-                    sub_key,
-                )
-                .await
+        let fallback;
+        let sub_key = if let Some(key) = selected_sub_key {
+            key
         } else {
-            self.api_direct_client()
-                .dispatch_typed_http(
-                    ep,
-                    endpoint_path,
-                    upstream_model,
-                    body_bytes,
-                    headers,
-                    self.config().tls_mode,
-                    fb_timeout,
-                    idle_timeout,
-                )
-                .await
-        }
+            fallback = self
+                .api_direct_client()
+                .select_sub_key(ep, &Default::default(), self.engine().now_ms())
+                .ok_or_else(|| {
+                    UpstreamStreamError::new(
+                        crate::error::UpstreamTransportKind::Protocol,
+                        "api endpoint has no ready sub-keys",
+                    )
+                })?;
+            &fallback
+        };
+        self.api_direct_client()
+            .dispatch_selected_http_tracked(
+                ep,
+                endpoint_path,
+                upstream_model,
+                body_bytes,
+                headers,
+                self.config().tls_mode,
+                fb_timeout,
+                idle_timeout,
+                sub_key,
+                submission,
+            )
+            .await
     }
 
     pub(super) fn resolve_pinned_cache_ttl_for_attempt(
@@ -521,6 +523,7 @@ impl FailoverRunner {
         codex_http_fallback: &mut super::codex_ws_fallback::CodexHttpFallback,
         gemini_turn_meta: &mut crate::craggemini_client::GeminiTurnDispatchMeta,
         google_submission: &mut crate::google_ai_plan::GoogleAiPlanSubmission,
+        submission: &mut crate::error::SubmissionState,
         ctx: &UnifiedRequestContext,
         inbound: &ParsedInbound,
         draft: &AttemptDraft,
@@ -856,16 +859,16 @@ impl FailoverRunner {
                         ..ApiEndpointRecord::default()
                     };
                     let resp = self
-                        .api_direct_client()
-                        .dispatch_typed_http(
+                        .dispatch_api_direct_http(
                             &ep,
                             outbound.endpoint_path.as_str(),
                             upstream_model,
                             body_bytes,
                             outbound.headers,
-                            self.config().tls_mode,
                             fb_timeout,
                             idle_timeout,
+                            None,
+                            submission,
                         )
                         .await?;
                     let dec =
@@ -1026,7 +1029,13 @@ impl FailoverRunner {
                 *hop_request_id = correlation_id(&req.request_id);
                 let resp = self
                     .crag_client()
-                    .dispatch_messages_with_prompt_spec(vm, &req, clean_prompt_spec.as_ref(), None)
+                    .dispatch_messages_tracked(
+                        vm,
+                        &req,
+                        clean_prompt_spec.as_ref(),
+                        None,
+                        submission,
+                    )
                     .await?;
                 if let Some(flag_val) = resp
                     .headers
@@ -1458,7 +1467,7 @@ impl FailoverRunner {
                 };
                 let resp = self
                     .api_direct_client()
-                    .dispatch_siwc_http(
+                    .dispatch_siwc_http_tracked(
                         &credential.proxy_url,
                         &credential.access_token,
                         upstream_model,
@@ -1469,6 +1478,7 @@ impl FailoverRunner {
                         })?),
                         fb_timeout,
                         idle_timeout,
+                        submission,
                     )
                     .await?;
                 Ok((
@@ -1858,6 +1868,7 @@ impl FailoverRunner {
                                 fb_timeout,
                                 idle_timeout,
                                 selected_sub_key,
+                                submission,
                             )
                             .await?;
                         if native_caller {
@@ -1961,6 +1972,7 @@ impl FailoverRunner {
                                 fb_timeout,
                                 idle_timeout,
                                 selected_sub_key,
+                                submission,
                             )
                             .await?;
                         Ok((
@@ -2072,6 +2084,7 @@ impl FailoverRunner {
                                 fb_timeout,
                                 idle_timeout,
                                 selected_sub_key,
+                                submission,
                             )
                             .await?;
                         Ok((
@@ -2148,6 +2161,7 @@ impl FailoverRunner {
                                 fb_timeout,
                                 idle_timeout,
                                 selected_sub_key,
+                                submission,
                             )
                             .await?;
                         let dec = GeminiUpstreamEventDecoder::new(

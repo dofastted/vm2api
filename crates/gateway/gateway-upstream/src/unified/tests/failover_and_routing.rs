@@ -3932,11 +3932,7 @@ async fn claude_retry_veto_before_first_sse_frame() {
         server.abort();
         assert!(server.await.unwrap_err().is_cancelled(), "veto={veto}");
         assert!(status >= 400);
-        assert_eq!(
-            hits.load(Ordering::SeqCst),
-            if veto == "none" { 2 } else { 1 },
-            "veto={veto}"
-        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "veto={veto}");
     }
 }
 
