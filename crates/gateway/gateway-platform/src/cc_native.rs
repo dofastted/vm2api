@@ -442,6 +442,7 @@ pub struct CcNativeBuildOptions {
     pub environment_date: Option<String>,
     pub environment_os_version: Option<String>,
     pub eager_tool_streaming: Option<bool>,
+    pub thinking_display_passthrough: bool,
     pub prompt_sections: Option<CcPromptSectionsConfig>,
     pub zero_billing: Option<CcZeroBillingConfig>,
     pub outbound_session_mode: Option<String>,
@@ -578,8 +579,8 @@ impl CcNativeBuilder {
         } else {
             build_cc_thinking_value(
                 &model_lower,
-                &draft.params().thinking,
-                draft.params().effort.as_deref(),
+                draft.params(),
+                opts.thinking_display_passthrough,
                 max_tokens,
                 is_official_cc_inbound,
                 open_loop_thinking,
@@ -723,7 +724,7 @@ impl CcNativeBuilder {
             if th_obj.get("display").and_then(Value::as_str) == Some("updates")
                 && !active_beta_lower.contains(BETA_THINKING_DISPLAY_UPDATES)
             {
-                th_obj.remove("display");
+                th_obj.insert("display".to_owned(), json!("omitted"));
             }
             if let Some(binding) = draft
                 .params()

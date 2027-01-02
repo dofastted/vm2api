@@ -151,9 +151,9 @@ pub(super) fn third_party_fill_enforces_system_4_blocks_c3_fp3_bare_reminder_and
     assert_eq!(wire_hdrs[20], json!(["x-claude-code-sandy-plover", "[]"]));
     let beta_hdr = out.headers.get("anthropic-beta").unwrap().to_str().unwrap();
     let betas: Vec<&str> = beta_hdr.split(',').collect();
-    assert_eq!(betas.len(), 16);
+    assert_eq!(betas.len(), 15);
     assert_eq!(betas[0], "claude-code-20250219");
-    assert_eq!(betas[13], BETA_THINKING_DISPLAY_UPDATES);
+    assert!(!betas.contains(&BETA_THINKING_DISPLAY_UPDATES));
 }
 
 pub(super) fn c3_rules_2_and_3_leading_user_synthesis_sandwich_folding_and_pure_control_exemption()

@@ -991,6 +991,8 @@ pub struct GenerationParams {
     pub effort: Option<CompactString>,
     pub thinking: ThinkingMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_thoughts: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_block_binding: Option<CompactString>,
     pub parallel_tool_calls: Option<bool>,
     pub response_format: Option<Value>,

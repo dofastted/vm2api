@@ -963,6 +963,7 @@ fn parse_responses_payload(
         req.params.service_tier = Some(CompactString::from(tier));
     }
     super::apply_cross_protocol_params(obj, &mut req)?;
+    apply_reasoning_summary(obj.get("reasoning"), &mut req);
 
     if let Some(input_val) = obj.get("input").filter(|v| !v.is_null()) {
         match input_val {
@@ -1569,6 +1570,7 @@ fn parse_responses_input_items(
                         };
                     }
                 }
+                apply_reasoning_summary(cfg_obj.get("reasoning"), req);
                 if let Some(fmt_val) = cfg_obj
                     .get("text")
                     .and_then(Value::as_object)
@@ -1696,6 +1698,20 @@ fn parse_responses_input_items(
     }
 
     Ok(())
+}
+
+fn apply_reasoning_summary(reasoning: Option<&Value>, req: &mut NormalizedFlatRequest) {
+    if matches!(
+        reasoning
+            .and_then(|r| r.get("summary"))
+            .and_then(Value::as_str),
+        Some("auto" | "concise" | "detailed")
+    ) {
+        req.params.include_thoughts = Some(true);
+        if req.params.thinking == ThinkingMode::Unspecified {
+            req.params.thinking = ThinkingMode::Adaptive { display: None };
+        }
+    }
 }
 
 fn normalize_responses_arguments(raw_args: Option<&Value>) -> String {

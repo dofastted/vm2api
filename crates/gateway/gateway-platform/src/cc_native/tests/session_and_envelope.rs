@@ -261,8 +261,12 @@ pub(super) fn cc_2_1_337_interactive_cli_full_rebuild_contract_parity() {
     ctx.official_passthrough = true; // must still be rebuilt as interactive `cli`!
     ctx.slot_switched = true;
 
-    let out_tr_a = CcNativeBuilder.fill(&draft_tr, &ctx).unwrap();
-    let out_tr_b = CcNativeBuilder.fill(&draft_tr, &ctx).unwrap();
+    let builder = CcNativeBuilder::configured(CcNativeBuildOptions {
+        thinking_display_passthrough: true,
+        ..Default::default()
+    });
+    let out_tr_a = builder.fill(&draft_tr, &ctx).unwrap();
+    let out_tr_b = builder.fill(&draft_tr, &ctx).unwrap();
 
     assert_eq!(
         out_tr_a.headers.get("user-agent").unwrap(),

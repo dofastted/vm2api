@@ -719,6 +719,9 @@ impl FailoverRunner {
                         || (draft.semantics().is_count_tokens && !supports_ct_prompt_spec),
                     crag_count_tokens_prompt_spec_v1: supports_ct_prompt_spec,
                     eager_tool_streaming: Some(eager_tool_streaming_enabled(routing_raw)),
+                    thinking_display_passthrough: routing_raw["compatibility"]["thinking_display"]
+                        .as_str()
+                        .is_some_and(|s| s.trim().eq_ignore_ascii_case("passthrough")),
                     prompt_sections: Some(resolved_sections),
                     zero_billing: Some(CcZeroBillingConfig::from_routing_compat(routing_raw)),
                     outbound_session_mode: Some(outbound_session_mode.to_owned()),
@@ -740,7 +743,7 @@ impl FailoverRunner {
                     cache_breakpoints_none,
                     ..CcNativeBuildOptions::default()
                 };
-                let outbound = CcNativeBuilder::new()
+                let mut outbound = CcNativeBuilder::new()
                     .fill_with_options(draft, slot_ctx, &build_opts)
                     .map_err(|e| {
                         GatewayError::Proto(gateway_proto::ProtoError::InvalidRequest(
@@ -916,6 +919,11 @@ impl FailoverRunner {
                     },
                     None => None,
                 };
+                if !draft.semantics().is_count_tokens
+                    && matches!(draft.params().thinking, gateway_ir::ThinkingMode::Disabled)
+                {
+                    outbound.payload.thinking = Some(serde_json::json!({"type":"disabled"}));
+                }
                 let body_bytes = crate::crag_uds::serialize_crag_body_once_with_rolling_compat(
                     &outbound.payload,
                     clean_prompt_spec.as_ref(),
