@@ -183,7 +183,14 @@ function Callbacks() {
           value={callbacks}
           onChange={(event) => setCallbacks(event.target.value)}
         />
-        <Button type='submit' disabled={!callbacks.trim()}>
+        <Button
+          type='submit'
+          disabled={!callbacks.trim()}
+          onMouseDown={(event) => {
+            if (event.currentTarget.form?.contains(document.activeElement))
+              event.preventDefault()
+          }}
+        >
           完成授权
         </Button>
       </form>
