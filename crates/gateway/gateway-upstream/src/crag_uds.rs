@@ -1056,6 +1056,14 @@ impl CragUdsClient {
         self.pool.get(socket_path).map(|q| q.len()).unwrap_or(0)
     }
 
+    #[cfg(test)]
+    pub(crate) fn pool_test_sender(&self, path: PathBuf, sender: http1::SendRequest<Full<Bytes>>) {
+        self.pool.entry(path).or_default().push_back(PooledUdsConn {
+            sender,
+            last_used: Instant::now(),
+        });
+    }
+
     pub fn resolve_socket_path(&self, vm: &VmRuntimeRecord) -> PathBuf {
         if let Some(sock) = &vm.kernel_socket {
             return sock.clone();
@@ -1389,36 +1397,31 @@ impl CragUdsClient {
         };
 
         *submission = SubmissionState::CragSubmitted;
-        let send_fut = sender.send_request(http_req);
+        let send_fut = sender.try_send_request(http_req);
         let resp = if first_byte_timeout.is_zero() {
-            send_fut.await.map_err(|err| {
-                UpstreamStreamError::new(
-                    UpstreamTransportKind::StreamReset,
-                    format!("crag uds send_request failed: {err}"),
-                )
-            })?
+            send_fut.await
         } else {
-            match tokio::time::timeout(first_byte_timeout, send_fut).await {
-                Ok(Ok(r)) => r,
-                Ok(Err(err)) => {
-                    return Err(UpstreamStreamError::new(
-                        UpstreamTransportKind::StreamReset,
-                        format!("crag uds send_request failed: {err}"),
-                    )
-                    .into());
-                }
-                Err(_) => {
-                    return Err(UpstreamStreamError::new(
+            tokio::time::timeout(first_byte_timeout, send_fut)
+                .await
+                .map_err(|_| {
+                    UpstreamStreamError::new(
                         UpstreamTransportKind::Timeout,
                         format!(
                             "crag uds first-byte timeout after {}ms",
                             first_byte_timeout.as_millis()
                         ),
                     )
-                    .into());
-                }
+                })?
+        }
+        .map_err(|err| {
+            if err.message().is_some() {
+                *submission = SubmissionState::NotSent;
             }
-        };
+            UpstreamStreamError::new(
+                UpstreamTransportKind::StreamReset,
+                format!("crag uds send_request failed: {}", err.error()),
+            )
+        })?;
 
         if !resp.status().is_success() {
             *submission = SubmissionState::Rejected;

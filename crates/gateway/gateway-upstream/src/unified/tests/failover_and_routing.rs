@@ -4133,6 +4133,68 @@ async fn claude_retry_veto_counts_dispatches() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+#[tokio::test]
+async fn claude_unwritten_pooled_request_switches_slots() {
+    use super::thinking_signature_repair::exec_anthropic_json_or_sse;
+    use http_body_util::Full;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let seen = hits.clone();
+    let (backup, standby) = spawn_qa_mock_server(move |_| {
+        seen.fetch_add(1, Ordering::SeqCst);
+        async {
+            let error = json!({"type":"invalid_request_error", "message":"backup"});
+            let body = json!({"type":"error", "error":error}).to_string();
+            http::Response::builder()
+                .status(400)
+                .body(Full::new(Bytes::from(body)))
+                .unwrap()
+        }
+    })
+    .await;
+    let path = std::path::Path::new("/virtual/stale.sock");
+    let (runner, _) = claude_slot_pair(
+        format!("unix:{}", path.display()),
+        backup,
+        json!({"failover":{"max_account_switches":1}}),
+    );
+    let execute = exec_anthropic_json_or_sse(
+        &runner,
+        "req-switch",
+        json!({
+            "model":"claude-sonnet-4-6","max_tokens":128000,"stream":true,
+            "messages":[{"role":"user","content":"hello"}]
+        }),
+    );
+    let (io, mut peer) = tokio::net::UnixStream::pair().unwrap();
+    peer.shutdown().await.unwrap();
+    io.readable().await.unwrap();
+    let (sender, conn) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(io))
+        .await
+        .unwrap();
+    assert!(sender.is_ready());
+    let client = runner.crag_client();
+    client.pool_test_sender(path.into(), sender);
+    let drive = async {
+        while client.pooled_idle_connections(path) > 0 {
+            tokio::task::yield_now().await;
+        }
+        let _ = conn.await;
+        assert_eq!(peer.read_to_end(&mut Vec::new()).await.unwrap(), 0);
+    };
+    let (status, body) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(execute, drive).0
+    })
+    .await
+    .unwrap();
+    standby.abort();
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert_eq!(status, 400);
+    assert!(!body.contains("claude_submission_uncertain"));
+}
+
 fn claude_slot_pair(
     a_url: String,
     b_url: String,
@@ -4263,8 +4325,14 @@ fn claude_slot_pair(
                 account_id: Some(CompactString::from(format!(
                     "11111111-1111-4111-8111-00000000000{n}"
                 ))),
-                dataplane: CompactString::const_new("http_mock"),
-                proxy_url: Some(url.clone()),
+                dataplane: if url.starts_with("unix:") {
+                    "crag"
+                } else {
+                    "http_mock"
+                }
+                .into(),
+                kernel_socket: url.strip_prefix("unix:").map(Into::into),
+                proxy_url: (!url.starts_with("unix:")).then(|| url.clone()),
                 persona_preset: Some("official_full".to_owned()),
                 ..Default::default()
             })
