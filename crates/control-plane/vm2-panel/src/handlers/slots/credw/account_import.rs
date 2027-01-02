@@ -579,9 +579,6 @@ fn extract_patch_body(config: &Map<String, Value>, is_codex: bool) -> Map<String
             if *k == "session_slots" && is_codex {
                 continue;
             }
-            if *k == "schedule_level" && is_codex {
-                continue;
-            }
             if *k == "auth_scheme" && (is_codex || !truthy(Some(v))) {
                 continue;
             }
@@ -1934,15 +1931,24 @@ mod tests {
         );
 
         let codex_with_level = serde_json::from_value::<Map<String, Value>>(json!({
-            "schedule_level": 3
+            "schedule_level": 10
         }))
         .unwrap();
+        assert!(validate_account_config(&codex_with_level, true).is_ok());
         assert_eq!(
-            validate_account_config(&codex_with_level, true)
-                .unwrap_err()
-                .1,
-            "invalid_schedule_level"
+            extract_patch_body(&codex_with_level, true).get("schedule_level"),
+            Some(&json!(10))
         );
+        for bad_level in [json!(0), json!(11), json!(3.5)] {
+            let cfg = serde_json::from_value::<Map<String, Value>>(json!({
+                "schedule_level": bad_level
+            }))
+            .unwrap();
+            assert_eq!(
+                validate_account_config(&cfg, true).unwrap_err().1,
+                "invalid_schedule_level"
+            );
+        }
 
         let claude_with_image_limit = serde_json::from_value::<Map<String, Value>>(json!({
             "quota_override": { "daily_image_limit": 10 }

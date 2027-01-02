@@ -205,12 +205,16 @@ impl SchedulerEngine {
                 if let Some(rt) = self.nodes.get(&cfg.node_key) {
                     let st = rt.inner.lock();
                     let codex = cfg.node_type == NodeType::CodexVm;
-                    let reset = if codex {
-                        st.codex_weight_reset_ms()
+                    let weight_tier = if codex && st.codex_degraded() {
+                        1
                     } else {
-                        st.quota_reset_7d_at_ms
+                        let reset = if codex {
+                            st.codex_weight_reset_ms()
+                        } else {
+                            st.quota_reset_7d_at_ms
+                        };
+                        cfg.effective_base_weight_tier_at(reset, now)
                     };
-                    let weight_tier = cfg.effective_base_weight_tier_at(reset, now);
                     let (cls, _) = admission::classify_node_with_state(
                         &snap,
                         &dummy_pool,

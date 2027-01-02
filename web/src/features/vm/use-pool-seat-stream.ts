@@ -324,6 +324,19 @@ export function mergeSeatVm(vm: Vm, snap: PoolSeatSnapshot): Vm {
         : !live && vm.rpm !== undefined
           ? 0
           : vm.rpm
+    const savedManual =
+      typeof vm.schedule_level_manual === 'number' &&
+      Number.isInteger(vm.schedule_level_manual) &&
+      vm.schedule_level_manual >= 1 &&
+      vm.schedule_level_manual <= 10
+        ? vm.schedule_level_manual
+        : vm.schedule_level_mode === 'manual' &&
+            typeof vm.schedule_level === 'number' &&
+            Number.isInteger(vm.schedule_level) &&
+            vm.schedule_level >= 1 &&
+            vm.schedule_level <= 10
+          ? vm.schedule_level
+          : null
     const fixed =
       live?.openai_degraded ??
       (vm.schedule_level_mode === 'fixed' ||
@@ -331,19 +344,21 @@ export function mergeSeatVm(vm: Vm, snap: PoolSeatSnapshot): Vm {
         vm.openai_degradation?.restricted === true)
     const nextAutoLevel = fixed
       ? 1
-      : typeof live?.weight_tier === 'number' &&
-          Number.isInteger(live.weight_tier) &&
-          live.weight_tier >= 1 &&
-          live.weight_tier <= 7
-        ? live.weight_tier
-        : vm.schedule_level_mode === 'manual'
-          ? 1
+      : savedManual != null
+        ? savedManual
+        : typeof live?.weight_tier === 'number' &&
+            Number.isInteger(live.weight_tier) &&
+            live.weight_tier >= 1 &&
+            live.weight_tier <= 7
+          ? live.weight_tier
           : vm.schedule_level
     const nextMode = fixed
       ? 'fixed'
-      : nextAutoLevel !== undefined
-        ? 'auto'
-        : vm.schedule_level_mode
+      : savedManual != null
+        ? 'manual'
+        : nextAutoLevel !== undefined
+          ? 'auto'
+          : vm.schedule_level_mode
     const nextSessions =
       vm.sessions ||
       nextSessionItems !== undefined ||

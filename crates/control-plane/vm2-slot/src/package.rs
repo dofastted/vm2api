@@ -201,7 +201,7 @@ pub fn active_hours_of(policy: &JsObject) -> JsValue {
     JsValue::Object(out)
 }
 
-fn policy_from_vm_kind(vm: &JsObject, codex: bool) -> JsObject {
+pub(crate) fn policy_from_vm_kind(vm: &JsObject, codex: bool) -> JsObject {
     let empty = JsObject::new();
     let policy = plain(vm.get("policy")).unwrap_or(&empty);
     let mut out = JsObject::new();
@@ -303,6 +303,9 @@ fn policy_from_vm_kind(vm: &JsObject, codex: bool) -> JsObject {
     }
     if let Some(p) = policy.get("priority").filter(|v| !v.is_null()) {
         out.set("priority", p.clone());
+        if policy.get("priorityPinned") == Some(&JsValue::Bool(true)) {
+            out.set("priorityPinned", true);
+        }
     }
     if let Some(q) = policy
         .get("quota")

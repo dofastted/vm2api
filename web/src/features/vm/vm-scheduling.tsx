@@ -378,17 +378,39 @@ export function VmSchedulingBlock({
         ) : null}
         <Tile
           label='调度优先级'
-          value={
-            Number.isInteger(level) && level >= 1 && level <= 10
+          value={(() => {
+            const savedManual = Number(vm.schedule_level_manual)
+            const hasSavedManual =
+              Number.isInteger(savedManual) &&
+              savedManual >= 1 &&
+              savedManual <= 10
+            if (vm.schedule_level_mode === 'fixed' && hasSavedManual) {
+              return `已设 P${savedManual}，降智期间按 1`
+            }
+            return Number.isInteger(level) && level >= 1 && level <= 10
               ? `${level} · ${vm.schedule_level_mode === 'fixed' ? '降智固定' : vm.schedule_level_mode === 'manual' ? '手动' : '自动'}`
               : '—'
+          })()}
+          own={
+            vm.schedule_level_mode === 'manual' ||
+            (vm.schedule_level_mode === 'fixed' &&
+              Number.isInteger(Number(vm.schedule_level_manual)) &&
+              Number(vm.schedule_level_manual) >= 1 &&
+              Number(vm.schedule_level_manual) <= 10)
           }
-          own={vm.schedule_level_mode === 'manual'}
-          title={
-            codex
-              ? '降智固定为 1，其他账号按 7D 重置倒计时自动计算（1–7）'
+          title={(() => {
+            const savedManual = Number(vm.schedule_level_manual)
+            const hasSavedManual =
+              Number.isInteger(savedManual) &&
+              savedManual >= 1 &&
+              savedManual <= 10
+            if (vm.schedule_level_mode === 'fixed' && hasSavedManual) {
+              return `已设 P${savedManual}，降智期间按 1，恢复后自动回到 P${savedManual}`
+            }
+            return codex
+              ? '权重等级 1–10，数值越大越优先；手动 1–10，自动按 7D 重置倒计时计算（1–7），降智期间固定为 1'
               : '权重等级 1–10，数值越大越优先；manual 为手动固定，auto 按 7D 重置倒计时计算（1–7）'
-          }
+          })()}
         />
         <Tile
           label='同级权重'
@@ -492,6 +514,7 @@ export function VmSchedulingBlock({
               <WeightTierBadge
                 tier={level}
                 mode={vm.schedule_level_mode ?? 'auto'}
+                manualTier={vm.schedule_level_manual}
               />
             </div>
           ) : (
@@ -898,32 +921,47 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
                 <div className='space-y-0.5'>
                   <Label>调度优先级</Label>
                   <p className='text-[11px] leading-4 text-muted-foreground'>
-                    {codex
-                      ? `当前 ${vm.schedule_level ?? 1}。降智固定为 1，其他账号按 7D 重置倒计时自动计算（1–7）。`
-                      : '数值越大越优先。自动按 7D 重置倒计时计算（1–7）；手动 1–10。'}
+                    {(() => {
+                      const savedManual = Number(vm.schedule_level_manual)
+                      const hasSavedManual =
+                        Number.isInteger(savedManual) &&
+                        savedManual >= 1 &&
+                        savedManual <= 10
+                      if (
+                        codex &&
+                        vm.schedule_level_mode === 'fixed' &&
+                        hasSavedManual
+                      ) {
+                        return `已设 P${savedManual}，降智期间按 1，恢复后自动回到 P${savedManual}。数值越大越优先；自动按 7D 重置倒计时计算（1–7），手动 1–10。`
+                      }
+                      if (codex && vm.schedule_level_mode === 'fixed') {
+                        return '当前降智固定为 1，恢复后按所选优先级生效。数值越大越优先；自动按 7D 重置倒计时计算（1–7），手动 1–10。'
+                      }
+                      return codex
+                        ? '数值越大越优先。自动按 7D 重置倒计时计算（1–7）；手动 1–10；降智期间固定为 1。'
+                        : '数值越大越优先。自动按 7D 重置倒计时计算（1–7）；手动 1–10。'
+                    })()}
                   </p>
                 </div>
-                {!codex && (
-                  <ChipGroup
-                    label='调度优先级'
-                    value={draft.level}
-                    options={[
-                      [
-                        'auto',
-                        vm.schedule_level_mode === 'auto' &&
-                        Number.isInteger(Number(vm.schedule_level))
-                          ? `自动（当前 ${vm.schedule_level}）`
-                          : '自动',
-                      ] as ['auto' | number, string],
-                      ...LEVELS.map((level): ['auto' | number, string] => [
-                        level,
-                        String(level),
-                      ]),
-                    ]}
-                    onChange={(level) => setDraft({ ...draft, level })}
-                    disabled={pending}
-                  />
-                )}
+                <ChipGroup
+                  label='调度优先级'
+                  value={draft.level}
+                  options={[
+                    [
+                      'auto',
+                      vm.schedule_level_mode === 'auto' &&
+                      Number.isInteger(Number(vm.schedule_level))
+                        ? `自动（当前 ${vm.schedule_level}）`
+                        : '自动',
+                    ] as ['auto' | number, string],
+                    ...LEVELS.map((level): ['auto' | number, string] => [
+                      level,
+                      String(level),
+                    ]),
+                  ]}
+                  onChange={(level) => setDraft({ ...draft, level })}
+                  disabled={pending}
+                />
               </div>
               <KnobRow
                 label='同优先级权重'

@@ -904,23 +904,25 @@ impl BackendNodeConfig {
         MainPoolKind::from_node(self.node_type, self.provider, self.protocol.as_deref())
     }
     pub fn effective_base_weight_tier(&self) -> u16 {
-        if self.node_type == NodeType::CodexVm {
-            return 1;
-        }
         let raw = match self.weight_tier_mode {
             WeightTierMode::Manual => self.weight_tier,
-            WeightTierMode::Auto7dReset => self.auto_weight_tier.unwrap_or(self.weight_tier),
+            WeightTierMode::Auto7dReset => {
+                if self.node_type == NodeType::CodexVm {
+                    1
+                } else {
+                    self.auto_weight_tier.unwrap_or(self.weight_tier)
+                }
+            }
         };
         raw.clamp(1, 10)
     }
 
-    /// Codex requires a dated weekly reset boundary even in manual snapshots.
     pub fn effective_base_weight_tier_at(
         &self,
         live_reset_7d_at_ms: Option<u64>,
         now_ms: u64,
     ) -> u16 {
-        if self.node_type != NodeType::CodexVm && self.weight_tier_mode == WeightTierMode::Manual {
+        if self.weight_tier_mode == WeightTierMode::Manual {
             return self.effective_base_weight_tier();
         }
         let Some(reset) = live_reset_7d_at_ms.filter(|&ms| ms > 0) else {

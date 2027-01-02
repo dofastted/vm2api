@@ -716,15 +716,15 @@ describe('VM scheduling priority', () => {
       const vm: Vm = {
         id: 'vm-01',
         platform,
-        schedule_level: platform === 'openai' ? 1 : 8,
-        schedule_level_mode: platform === 'openai' ? 'fixed' : 'manual',
+        schedule_level: 8,
+        schedule_level_mode: 'manual',
+        schedule_level_manual: 8,
         weight: 42,
       }
       const list = render(vm)
       expect(list).toContain('>调度 · 优先级<div role="separator"')
-      const label = platform === 'openai' ? '降智固定' : '手动'
       expect(cellOf(list, 'sched')).toContain(
-        `<b>P${vm.schedule_level}</b> <small>${label}</small>`
+        `<b>P${vm.schedule_level}</b> <small>手动</small>`
       )
       expect(list).not.toMatch(/等级|权重/)
 
@@ -734,7 +734,7 @@ describe('VM scheduling priority', () => {
         </QueryClientProvider>
       )
       expect(detail).toContain('>调度优先级</span>')
-      expect(detail).toContain(`>${vm.schedule_level} · ${label}</span>`)
+      expect(detail).toContain(`>${vm.schedule_level} · 手动</span>`)
 
       const editor = renderToStaticMarkup(
         <QueryClientProvider client={new QueryClient()}>
@@ -742,16 +742,45 @@ describe('VM scheduling priority', () => {
         </QueryClientProvider>
       )
       const priority = 'role="radiogroup" aria-label="调度优先级"'
+      expect(editor).toContain(priority)
+      expect(editor).toMatch(/role="radio" aria-checked="true"[^>]*>8</)
+      const draft = draftOf(vm)
+      draft.level = 10
+      draft.weight = { own: true, value: 17 }
+      expect(patchOf(vm, draft)).toEqual({ schedule_level: 10, weight: 17 })
       if (platform === 'openai') {
-        expect(editor).not.toContain(priority)
-        expect(editor).toContain('降智固定为 1')
-        const draft = draftOf(vm)
-        draft.level = 10
-        draft.weight = { own: true, value: 17 }
-        expect(patchOf(vm, draft)).toEqual({ weight: 17 })
-      } else {
-        expect(editor).toContain(priority)
-        expect(editor).toMatch(/role="radio" aria-checked="true"[^>]*>8</)
+        const degradedManual: Vm = {
+          id: 'vm-01',
+          platform: 'openai',
+          schedule_level: 1,
+          schedule_level_mode: 'fixed',
+          schedule_level_manual: 10,
+          weight: 42,
+        }
+        const degradedList = render(degradedManual)
+        expect(cellOf(degradedList, 'sched')).toContain(
+          '已设 P10，降智期间按 1'
+        )
+        const degradedDetail = renderToStaticMarkup(
+          <QueryClientProvider client={new QueryClient()}>
+            <VmSchedulingBlock vm={degradedManual} />
+          </QueryClientProvider>
+        )
+        expect(degradedDetail).toContain('已设 P10，降智期间按 1')
+        const degradedEditor = renderToStaticMarkup(
+          <QueryClientProvider client={new QueryClient()}>
+            <VmSchedulingEditor vm={degradedManual} />
+          </QueryClientProvider>
+        )
+        expect(degradedEditor).toContain(priority)
+        expect(degradedEditor).toContain('已设 P10，降智期间按 1')
+        expect(degradedEditor).toMatch(
+          /role="radio" aria-checked="true"[^>]*>10</
+        )
+        const d = draftOf(degradedManual)
+        expect(d.level).toBe(10)
+        d.level = 'auto'
+        expect(patchOf(degradedManual, d)).toEqual({ schedule_level: null })
       }
       const limits = renderToStaticMarkup(
         <QueryClientProvider client={new QueryClient()}>

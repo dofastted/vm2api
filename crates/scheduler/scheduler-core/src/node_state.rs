@@ -105,6 +105,7 @@ pub struct AtomicNodeFast {
     pub quota_reset_5h_at_ms: AtomicU64,
     pub quota_reset_7d_at_ms: AtomicU64,
     pub codex_weight_reset_ms: AtomicU64,
+    pub codex_degraded: std::sync::atomic::AtomicBool,
     pub daily_sessions_used: AtomicU32,
     pub last_recent_session_ms: AtomicU64,
     pub last_success_at_ms: AtomicU64,
@@ -133,6 +134,7 @@ impl Default for AtomicNodeFast {
             quota_reset_5h_at_ms: AtomicU64::new(0),
             quota_reset_7d_at_ms: AtomicU64::new(0),
             codex_weight_reset_ms: AtomicU64::new(0),
+            codex_degraded: std::sync::atomic::AtomicBool::new(false),
             daily_sessions_used: AtomicU32::new(0),
             last_recent_session_ms: AtomicU64::new(0),
             last_success_at_ms: AtomicU64::new(0),
@@ -910,6 +912,8 @@ impl NodeMutable {
             .store(self.quota_reset_7d_at_ms.unwrap_or(0), Ordering::Release);
         fast.codex_weight_reset_ms
             .store(self.codex_weight_reset_ms().unwrap_or(0), Ordering::Release);
+        fast.codex_degraded
+            .store(self.codex_degraded(), Ordering::Release);
         fast.daily_sessions_used
             .store(self.daily_sessions_used, Ordering::Release);
         fast.kernel_full_until_ms

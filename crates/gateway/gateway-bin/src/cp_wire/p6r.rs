@@ -3215,6 +3215,7 @@ impl SlotSchedRuntime for P6Runtime {
         }
         if codex && recover_degraded_slot(&self.store, &vm_id, &self.update_degraded).await? {
             rc += 1;
+            (self.on_resync)("codex_degraded_recover");
         }
         self.engine_delete_sticky(&vm_id);
         if !codex {

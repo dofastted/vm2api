@@ -94,6 +94,7 @@ export type CandidateNode = {
   protocol?: string | null
   weight_tier_mode: 'manual' | 'auto' | 'fixed'
   base_weight_tier: number
+  schedule_level_manual?: number | null
   base_sub_weight: number
   inflight: number
   max_concurrency: number
@@ -161,20 +162,25 @@ export function buildCandidates(
       runtime_kind,
       dataplane,
       protocol: codex ? 'openai' : 'anthropic',
-      weight_tier_mode:
-        codex && vm.schedule_level_mode === 'manual'
-          ? 'auto'
-          : (vm.schedule_level_mode ?? 'auto'),
+      weight_tier_mode: vm.schedule_level_mode ?? 'auto',
       base_weight_tier: codex
-        ? (vm.schedule_level_mode ?? 'auto') === 'auto' &&
-          Number.isInteger(lvl) &&
-          lvl >= 1 &&
-          lvl <= 7
-          ? lvl
-          : 1
+        ? vm.schedule_level_mode === 'fixed'
+          ? 1
+          : vm.schedule_level_mode === 'manual' &&
+              Number.isInteger(lvl) &&
+              lvl >= 1 &&
+              lvl <= 10
+            ? lvl
+            : (vm.schedule_level_mode ?? 'auto') === 'auto' &&
+                Number.isInteger(lvl) &&
+                lvl >= 1 &&
+                lvl <= 7
+              ? lvl
+              : 1
         : Number.isInteger(lvl) && lvl >= 1 && lvl <= 10
           ? lvl
           : 5,
+      schedule_level_manual: vm.schedule_level_manual ?? null,
       base_sub_weight: Number(vm.weight) > 0 ? Number(vm.weight) : 10,
       inflight: Number(vm.inflight) || 0,
       max_concurrency: Number(vm.max_concurrency) || 0,
@@ -682,6 +688,10 @@ export function PoolMembersTab({
                           <WeightTierBadge
                             tier={row.effectiveTier}
                             mode={row.weightMode}
+                            manualTier={
+                              row.member.schedule_level_manual ??
+                              row.candidate?.schedule_level_manual
+                            }
                             override={
                               row.member.node_type !== 'codex_vm' &&
                               row.member.weight_tier_override != null

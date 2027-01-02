@@ -912,6 +912,17 @@ pub fn manual_schedule_level_of(vm: Option<&Value>) -> Option<f64> {
     normalized_manual_level(path(vm, &["policy", "priority"]))
 }
 
+pub fn codex_manual_schedule_level_of(vm: Option<&Value>) -> Option<f64> {
+    let vm = vm?;
+    if let Some(policy) = vm.get("policy").filter(|p| p.is_object()) {
+        if policy.get("priorityPinned") != Some(&Value::Bool(true)) {
+            return None;
+        }
+        return normalized_manual_level(policy.get("priority"));
+    }
+    normalized_manual_level(vm.get("schedule_level_manual"))
+}
+
 fn weekly_reset_at(unified: Option<&Value>, now: f64) -> Value {
     let header = header_window_or_empty(unified, "7d", now);
     let hr = coalesce(&[header.get("reset"), header.get("resets_at")])

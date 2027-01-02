@@ -1361,22 +1361,24 @@ fn effective_base_weight_tier_at_tracks_live_7d_reset_and_live_snapshot_compat()
 
     node.node_type = NodeType::CodexVm;
     node.weight_tier = 10;
-    for mode in [WeightTierMode::Manual, WeightTierMode::Auto7dReset] {
-        node.weight_tier_mode = mode;
-        for missing in [None, Some(0), Some(now - 1), Some(now)] {
-            assert_eq!(node.effective_base_weight_tier_at(missing, now), 1);
-        }
-        for d in 1..=7u64 {
-            let reset = now + d * day;
-            assert_eq!(
-                node.effective_base_weight_tier_at(Some(reset - 1), now),
-                (8 - d) as u16
-            );
-            assert_eq!(
-                node.effective_base_weight_tier_at(Some(reset), now),
-                (7 - d).max(1) as u16
-            );
-        }
+    node.weight_tier_mode = WeightTierMode::Manual;
+    for reset in [None, Some(0), Some(now - 1), Some(now), Some(now + day)] {
+        assert_eq!(node.effective_base_weight_tier_at(reset, now), 10);
+    }
+    node.weight_tier_mode = WeightTierMode::Auto7dReset;
+    for missing in [None, Some(0), Some(now - 1), Some(now)] {
+        assert_eq!(node.effective_base_weight_tier_at(missing, now), 1);
+    }
+    for d in 1..=7u64 {
+        let reset = now + d * day;
+        assert_eq!(
+            node.effective_base_weight_tier_at(Some(reset - 1), now),
+            (8 - d) as u16
+        );
+        assert_eq!(
+            node.effective_base_weight_tier_at(Some(reset), now),
+            (7 - d).max(1) as u16
+        );
     }
 
     let legacy_live: LiveNodeSnapshot = serde_json::from_str(
