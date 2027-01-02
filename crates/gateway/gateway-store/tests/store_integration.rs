@@ -33,24 +33,7 @@ impl Drop for TempDir {
     }
 }
 
-fn test_env_url(keys: &[&str]) -> Option<String> {
-    keys.iter().find_map(|k| {
-        std::env::var(k)
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-    })
-}
-
-use gateway_store::test_pg_url;
-
-fn test_redis_url() -> Option<String> {
-    test_env_url(&["TEST_REDIS_URL", "VM2API_TEST_REDIS_URL"])
-}
-
-fn test_redis_state_url() -> Option<String> {
-    test_env_url(&["TEST_REDIS_STATE_URL", "VM2API_TEST_REDIS_STATE_URL"])
-}
+use gateway_store::{test_pg_url, test_redis_state_url, test_redis_url};
 
 struct TestPg {
     base_url: String,

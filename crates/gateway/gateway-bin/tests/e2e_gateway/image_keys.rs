@@ -322,12 +322,15 @@ async fn image_runtime_with_engine(
         db_driver: DbBackend::Postgres,
         database_url: Some(pg.url.clone()),
         pg_pool_max: 4,
-        redis_url: std::env::var("TEST_REDIS_URL").ok(),
+        redis_url: gateway_store::test_redis_url(),
         redis_key_prefix: format!("{}:", pg.schema),
         external_topology: true,
         ..Default::default()
     };
     let mut wired = WiredGatewayRuntime::open(&cfg, engine).await.unwrap();
+    if cfg.redis_url.is_some() {
+        assert!(wired.store.health_stats().redis_connected);
+    }
     wired.dataplane.fleet_store = Arc::new(ImageFleet(wired.dataplane.fleet_store.clone(), false));
     wired
 }
@@ -3314,9 +3317,6 @@ async fn image_only_bridges_and_images_use_native_image_ops_and_confirmed_tcp_wr
     let a = tokio::spawn(async move { axum::serve(codex, mock).await.unwrap() });
     let b = tokio::spawn(async move { axum::serve(google, gem).await.unwrap() });
     let mut wired = image_runtime(&pg, &tmp).await;
-    if std::env::var_os("TEST_REDIS_URL").is_some() {
-        assert!(wired.store.health_stats().redis_connected);
-    }
     wired.dataplane.fleet_store = Arc::new(ImageFleet(wired.dataplane.fleet_store.clone(), true));
     wire_image_clients(&mut wired, &tmp);
     image_topology(&wired.dataplane.engine, true);
