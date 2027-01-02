@@ -3942,10 +3942,16 @@ mod tests {
         check_gemini_quota_retest(Retest::Concurrent429).await;
     }
 
+    #[tokio::test]
+    async fn gemini_quota_retest_429_persists_new_deadline() {
+        check_gemini_quota_retest(Retest::Limited).await;
+    }
+
     enum Retest {
         Manual,
         Background,
         Concurrent429,
+        Limited,
     }
 
     async fn check_gemini_quota_retest(case: Retest) {
@@ -4082,12 +4088,20 @@ mod tests {
         deps.scheduler = view.clone();
         let loopback = Arc::new(InProcessGeminiLoopback::default());
         let during_test = engine.clone();
+        let limited = matches!(case, Retest::Limited);
+        let retry_at = engine.now_ms() + 90_000;
         let router = axum::Router::new().route("/v1beta/models/gemini-4-neon:streamGenerateContent",
             axum::routing::post(move || async move {
                 if let Some(lease) = concurrent {
                     assert!(during_test.release(quota(lease)).ok);
                 }
-                ([("content-type", "text/event-stream")], "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"OK\"}]},\"finishReason\":\"STOP\"}]}\n\n")
+                if limited {
+                    gateway_upstream::GEMINI_MODEL_TEST.with(|facts| {
+                        facts.replace(Some(json!({"http_status":429, "group":"gemini", "retry_at_ms":retry_at})));
+                    });
+                    return (axum::http::StatusCode::TOO_MANY_REQUESTS, [("content-type", "application/json")], r#"{"error":{"code":429}}"#);
+                }
+                (axum::http::StatusCode::OK, [("content-type", "text/event-stream")], "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"OK\"}]},\"finishReason\":\"STOP\"}]}\n\n")
             }));
         loopback.bind(
             router,
@@ -4121,7 +4135,8 @@ mod tests {
             )
             .await;
             assert_eq!(status, 200, "{body}");
-            assert_eq!(body["data"]["result"]["state"], "completed", "{body}");
+            let expected = if limited { "failed" } else { "completed" };
+            assert_eq!(body["data"]["result"]["state"], expected, "{body}");
         }
         let resumed = engine.acquire(request("resumed")).await;
         persist().await;
@@ -4133,12 +4148,17 @@ mod tests {
             .await
             .unwrap()
             .get(0);
+        let active_penalties = store
+            .load_active_node_penalties(engine.now_ms())
+            .await
+            .unwrap();
+        if limited {
+            assert_eq!(active_penalties.len(), 1);
+            assert_eq!(active_penalties[0].cooldown_until_ms, retry_at);
+        }
         let restarted = SchedulerEngine::new(Default::default());
         restarted.bootstrap(BootstrapRequest {
-            active_penalties: store
-                .load_active_node_penalties(engine.now_ms())
-                .await
-                .unwrap(),
+            active_penalties,
             credential_health_states: store
                 .load_credential_health_states(engine.now_ms())
                 .await
@@ -4164,6 +4184,18 @@ mod tests {
         let live = view.environment_restriction("gem-test");
         let last = &live["liveNode"]["health_verdict"]["gemini"]["last_test"];
         assert_eq!(last["model"], "gemini-4-neon", "{live}");
+        if limited {
+            assert_eq!(last["http_status"], 429);
+            assert_eq!(
+                engine.model_cooldown_until_ms("gemini_env:gem-test", "group:gemini"),
+                retry_at
+            );
+            assert_eq!(
+                (resumed.is_err(), rows, after_restart.is_err()),
+                (true, 1, true)
+            );
+            return;
+        }
         assert_eq!(last["http_status"], 200);
         assert_eq!(
             (resumed.is_ok(), rows, after_restart.is_ok()),

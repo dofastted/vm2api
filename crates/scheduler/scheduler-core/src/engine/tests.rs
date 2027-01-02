@@ -179,6 +179,7 @@ async fn gemini_quota_retest_preserves_operator_and_credential_blocks() {
         "verification_required",
         "account_banned",
         "invalid_grant",
+        "VALIDATION_REQUIRED",
     ] {
         let (engine, clock, key) = gemini_test_engine();
         let success = scheduler_proto::HealthObserveRequest {
@@ -206,6 +207,15 @@ async fn gemini_quota_retest_preserves_operator_and_credential_blocks() {
         });
         clock.advance_ms(1);
         match reason {
+            "VALIDATION_REQUIRED" => {
+                let response = engine.observe_health(scheduler_proto::HealthObserveRequest {
+                    http_status: Some(403),
+                    upstream_reason: Some(reason.into()),
+                    error_code: Some("gemini_account_verification_required".into()),
+                    ..success.clone()
+                });
+                assert!(response.accepted > 0);
+            }
             "invalid_grant" => {
                 engine.observe_health(scheduler_proto::HealthObserveRequest {
                     node_key: key.clone(),

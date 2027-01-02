@@ -17,6 +17,10 @@ use scheduler_proto::{
 use std::collections::HashSet;
 use std::sync::Arc;
 
+fn is_gemini_quota_cooldown(entry: &ModelCooldownEntry) -> bool {
+    matches!(entry.reason.as_str(), "quota_exhausted" | "rate_limit_429")
+}
+
 fn user_action_unschedulable_reason(action: credential_health::UserAction) -> &'static str {
     match action {
         credential_health::UserAction::Reauth => "reauth_required",
@@ -241,12 +245,13 @@ impl SchedulerEngine {
                     .filter(|t| t.model == model)
                     .and_then(|t| t.group_scope)
             });
-        let quota = |e: &ModelCooldownEntry| {
-            matches!(e.reason.as_str(), "quota_exhausted" | "rate_limit_429")
-        };
         let mut changed = false;
         for scope in [Some(model), group_scope.as_deref()].into_iter().flatten() {
-            let Some(entry) = st.model_cooldowns.get_mut(scope).filter(|e| quota(e)) else {
+            let Some(entry) = st
+                .model_cooldowns
+                .get_mut(scope)
+                .filter(|e| is_gemini_quota_cooldown(e))
+            else {
                 continue;
             };
             if let Some(until) = retry {
@@ -276,7 +281,10 @@ impl SchedulerEngine {
         if let Some(group) = group_scope
             .as_deref()
             .and_then(|s| s.strip_prefix("group:"))
-            && let Some(entry) = st.model_group_cooldowns.get_mut(group).filter(|e| quota(e))
+            && let Some(entry) = st
+                .model_group_cooldowns
+                .get_mut(group)
+                .filter(|e| is_gemini_quota_cooldown(e))
         {
             if let Some(until) = retry {
                 entry.until_ms = until;
@@ -296,7 +304,8 @@ impl SchedulerEngine {
         let guard = self.health_tracker.lock_codex(&req.node_key);
         let host = self.uses_gemini_model_test(&req.node_key);
         let model_test = host && req.source == "model_test";
-        let stale = model_test
+        let now = self.now_ms();
+        let reject_test = model_test
             && self.nodes.get(&req.node_key).is_some_and(|rt| {
                 let st = rt.inner.lock();
                 let last = st.gemini_health.as_ref().and_then(|h| h.last_test.as_ref());
@@ -305,16 +314,32 @@ impl SchedulerEngine {
                 {
                     return true;
                 }
-                req.http_status == Some(200)
-                    && (st
-                        .pending_gemini_test
-                        .as_ref()
-                        .is_some_and(|test| test.superseded)
-                        || (st.gemini_needs_user_action()
-                            && (!st.model_cooldowns.is_empty()
-                                || !st.model_group_cooldowns.is_empty())))
+                if req.http_status != Some(200) {
+                    return false;
+                }
+                if st
+                    .pending_gemini_test
+                    .as_ref()
+                    .is_some_and(|test| test.superseded)
+                {
+                    return true;
+                }
+                let verification = matches!(
+                    st.gemini_health.as_ref().and_then(|h| h.reason.as_deref()),
+                    Some(
+                        "VALIDATION_REQUIRED"
+                            | "verification_required"
+                            | "gemini_account_verification_required"
+                    )
+                );
+                (verification || st.gemini_needs_user_action())
+                    && st
+                        .model_cooldowns
+                        .values()
+                        .chain(st.model_group_cooldowns.values())
+                        .any(|entry| entry.until_ms > now && is_gemini_quota_cooldown(entry))
             });
-        if stale || !self.health_tracker.accepts(&req.node_key, &req.codex_grant) {
+        if reject_test || !self.health_tracker.accepts(&req.node_key, &req.codex_grant) {
             return HealthObserveResponse {
                 ok: false,
                 accepted: 0,
@@ -323,7 +348,6 @@ impl SchedulerEngine {
                 verdict: None,
             };
         }
-        let now = self.now_ms();
         let snap = self.config.load();
         let resp = self
             .health_tracker
