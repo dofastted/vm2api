@@ -245,12 +245,19 @@ fn eligibility(code: &str) -> Option<ReasonCode> {
         | "client_unsupported"
         | "gemini_client_unsupported" => Some(ClientUnsupported),
         "ineligible" | "gemini_account_ineligible" => Some(AccountIneligible),
-        "TOS_VIOLATION"
-        | "ACCOUNT_SUSPENDED"
-        | "GEMINI_ACCOUNT_SUSPENDED"
-        | "suspended"
-        | "gemini_account_suspended"
-        | "gemini_account_tos_disabled" => Some(AccountBanned),
+        code if matches!(
+            code.trim().to_ascii_lowercase().as_str(),
+            "permanent_ban"
+                | "account_banned"
+                | "tos_violation"
+                | "account_suspended"
+                | "suspended"
+                | "gemini_account_suspended"
+                | "gemini_account_tos_disabled"
+        ) =>
+        {
+            Some(AccountBanned)
+        }
         code if is_auth_rejection(code) => Some(Reauth),
         "ban_suspected" => Some(BanSuspected),
         _ => None,

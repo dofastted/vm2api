@@ -44,6 +44,7 @@ pub struct ReservedSlot {
     pub daily_image_account_key: Option<CompactString>,
     pub account_key: Option<CompactString>,
     pub reserved_at_ms: u64,
+    pub(crate) credential_epoch: u64,
 }
 
 pub struct AdmissionTicket {

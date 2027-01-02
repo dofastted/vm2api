@@ -130,11 +130,7 @@ impl SchedulerEngine {
             node_key,
             ..Default::default()
         };
-        if self
-            .health_tracker
-            .credential_replaced_request(&req, &self.delta_ring, now)
-            .cleared
-        {
+        if self.reset_credential(&req, now).cleared {
             self.clear_identity_drift_lock(&req.node_key);
             drop(guard);
             self.try_handoff_for_node(&req.node_key);
@@ -364,15 +360,44 @@ impl SchedulerEngine {
         resp
     }
 
+    fn reset_credential(
+        &self,
+        req: &HealthCredentialReplacedRequest,
+        now: u64,
+    ) -> HealthCredentialReplacedResponse {
+        let resp = self
+            .health_tracker
+            .credential_replaced_request(req, &self.delta_ring, now);
+        if resp.cleared
+            && let Some(rt) = self.nodes.get(&req.node_key)
+        {
+            let mut st = rt.inner.lock();
+            st.credential_epoch = st.credential_epoch.wrapping_add(1);
+        }
+        resp
+    }
+
+    fn stale_credential_failure(
+        &self,
+        lease: &ActiveLease,
+        class: ErrorClass,
+        status: u16,
+    ) -> bool {
+        (matches!(class, ErrorClass::AuthError | ErrorClass::PermanentBan)
+            || matches!(status, 401 | 403))
+            && self
+                .nodes
+                .get(&lease.node_key)
+                .is_some_and(|rt| rt.inner.lock().credential_epoch != lease.credential_epoch)
+    }
+
     pub fn credential_replaced(
         &self,
         req: HealthCredentialReplacedRequest,
     ) -> HealthCredentialReplacedResponse {
         let guard = self.health_tracker.lock_codex(&req.node_key);
         let now = self.now_ms();
-        let resp = self
-            .health_tracker
-            .credential_replaced_request(&req, &self.delta_ring, now);
+        let resp = self.reset_credential(&req, now);
         if self.health_tracker.uses_gemini_model_test(&req.node_key) {
             if let Some(rt) = self.nodes.get(&req.node_key) {
                 let mut st = rt.inner.lock();
@@ -461,6 +486,9 @@ impl SchedulerEngine {
         if self.health_tracker.uses_gemini_model_test(&lease.node_key) {
             let _guard = self.health_tracker.lock_codex(&lease.node_key);
             let eff_class = health::infer_error_class(failure);
+            if self.stale_credential_failure(lease, eff_class, failure.http_status) {
+                return FailureVerdict::Recorded;
+            }
             let (legacy_sched, legacy_reason) = self
                 .nodes
                 .get(&lease.node_key)
@@ -611,7 +639,15 @@ impl SchedulerEngine {
         failure: &FailureReport,
         now: u64,
     ) -> bool {
-        if lease.node_type != NodeType::ClaudeVm || failure.http_status != 401 {
+        if lease.node_type != NodeType::ClaudeVm {
+            return false;
+        }
+        let revoked = matches!(failure.http_status, 400 | 403)
+            && matches!(
+                failure.error_signature.as_deref().map(str::trim),
+                Some("oauth_revoked" | "invalid_grant" | "oauth_invalid_grant" | "token_revoked")
+            );
+        if failure.http_status != 401 && !revoked {
             return false;
         }
         if !matches!(
@@ -669,6 +705,9 @@ impl SchedulerEngine {
             .credential_health
             .mode_for_node_type(lease.node_type);
         let eff_class = health::infer_error_class(failure);
+        if self.stale_credential_failure(lease, eff_class, failure.http_status) {
+            return FailureVerdict::Recorded;
+        }
         if mode == CredentialHealthMode::Off
             || health::is_request_scoped_failure(lease.node_type, failure)
             || health::is_c_class_soft_backoff_failure(lease.node_type, failure)
@@ -787,6 +826,23 @@ impl SchedulerEngine {
         if !outcome.breaker_tripped {
             if let Some(ref v) = outcome.verdict {
                 match v.credential {
+                    credential_health::CredentialState::Revoked
+                        if matches!(lease.node_type, NodeType::ClaudeVm | NodeType::CodexVm)
+                            && matches!(
+                                eff_class,
+                                ErrorClass::PermanentBan | ErrorClass::AuthError
+                            ) =>
+                    {
+                        self.apply_health_verdict_to_node(&lease.node_key, v);
+                        self.events.emit(
+                            SchedulerEventKind::NodeCooldown,
+                            Some(lease.resolved_pool_id.clone()),
+                            Some(lease.node_key.clone()),
+                            Some(lease.request_id.clone()),
+                            Some("oauth_revoked".to_owned()),
+                        );
+                        return FailureVerdict::Recorded;
+                    }
                     credential_health::CredentialState::SuspectedBan { until_ms, .. }
                         if matches!(
                             eff_class,
@@ -1133,14 +1189,13 @@ impl SchedulerEngine {
             req.permanent_only,
         );
         if req.credential_replaced {
-            let _ = self.health_tracker.credential_replaced_request(
+            self.reset_credential(
                 &HealthCredentialReplacedRequest {
                     node_key: req.node_key.clone(),
                     channel: None,
                     source: None,
                     observed_at_ms: Some(now),
                 },
-                &self.delta_ring,
                 now,
             );
             if self.health_tracker.uses_gemini_model_test(&req.node_key)
