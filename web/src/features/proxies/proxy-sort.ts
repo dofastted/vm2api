@@ -275,6 +275,10 @@ function importLineEndpoint(line: string): string | null {
     return host.includes('.') || line.includes(text) ? text : null
   }
 
+  const first = line.match(/^(\[[^\]]+\]|[^:]+):(\d+):[^:]*:/)
+  if (first && (IPV4.test(first[1]) || first[1].startsWith('['))) {
+    return endpoint(first[1], first[2])
+  }
   const at = line.lastIndexOf('@')
   if (at > 0) {
     const m = line.slice(at + 1).match(/^(\[[^\]]+\]|[^:]+):(\d+)$/)
@@ -297,14 +301,23 @@ function importLineEndpoint(line: string): string | null {
   return null
 }
 
+function proxySearchInput(q: string) {
+  const text = q.replace(/^['"\s]+|['"\s]+$/g, '')
+  const uri = text.match(/^[a-z][a-z0-9+.-]*:\/\/([^/?#]*)/)
+  const uriHost = uri && uri[1].slice(uri[1].lastIndexOf('@') + 1)
+  return { candidate: uriHost ?? text, uriHost }
+}
+
+export function proxySearchEndpoint(query: string) {
+  if (!query.includes(':')) return null
+  return importLineEndpoint(proxySearchInput(query.toLowerCase()).candidate)
+}
+
 export function normalizeProxySearchTerms(rawQuery: string): string[] {
   const q = rawQuery.trim().toLowerCase()
   if (!q) return []
-  const text = q.replace(/^['"\s]+|['"\s]+$/g, '')
-  const uri = text.match(/^[a-z][a-z0-9+.-]*:\/\/([^/?#]*)/)
-  const uriHost = uri ? uri[1].slice(uri[1].lastIndexOf('@') + 1) : ''
-  if (uri && !uriHost) return [q]
-  const candidate = uriHost || text
+  const { candidate, uriHost } = proxySearchInput(q)
+  if (!candidate) return [q]
 
   const host = candidate.slice(candidate.lastIndexOf('@') + 1)
   if (IPV4.test(host)) return [host]
