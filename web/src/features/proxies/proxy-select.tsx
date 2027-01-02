@@ -86,12 +86,16 @@ export function ProxyMenu({
   const search = useRef<HTMLInputElement>(null)
   const scroll = useRef<HTMLDivElement>(null)
   const [query, setQuery] = useState('')
+  const [source, setSource] = useState<'typed' | 'paste'>('typed')
   const [cursor, setCursor] = useState<string>()
   const ordered = useMemo(
     () => orderedProxies(choices, currentId),
     [choices, currentId]
   )
-  const rows = useMemo(() => matchingProxies(ordered, query), [ordered, query])
+  const rows = useMemo(
+    () => matchingProxies(ordered, query, source),
+    [ordered, query, source]
+  )
   const missingEndpoint = !rows.length && !!proxySearchEndpoint(query)
   const selectable = multiple ? rows.filter((row) => !row.reason) : []
   const allChecked =
@@ -127,8 +131,9 @@ export function ProxyMenu({
               ? '没有匹配的代理，试试其他关键词'
               : ''
 
-  function updateQuery(text: string) {
+  function updateQuery(text: string, input: typeof source = 'typed') {
     setQuery(text)
+    setSource(input)
     setCursor(undefined)
     if (scroll.current) scroll.current.scrollTop = 0
   }
@@ -195,7 +200,7 @@ export function ProxyMenu({
             )
             if (!address) return
             e.preventDefault()
-            updateQuery(address)
+            updateQuery(address, 'paste')
           }}
           onChange={(e) => updateQuery(e.target.value)}
           onKeyDown={(e) => {

@@ -128,32 +128,54 @@ describe('proxy picker', () => {
     { platform: 'codex' }
   )
   const entries = orderedProxies(pool.choices)
-  const ids = (text: string) => matchingProxies(entries, text).map((p) => p.id)
+  const ids = (text: string, source: 'typed' | 'paste' = 'typed') =>
+    matchingProxies(entries, text, source).map((p) => p.id)
   const fields = ['sample', 'example'].join(':')
 
   it.each(['socks5', 'socks5h', 'http'])(
     'uses only the exact endpoint from a pasted %s URL',
     (scheme) => {
-      expect(ids(`${scheme}://${endpoint}`)).toEqual([target.id])
-      expect(ids(`${scheme}://${fields}@${endpoint}`)).toEqual([target.id])
+      expect(ids(`${scheme}://${endpoint}`, 'paste')).toEqual([target.id])
+      expect(ids(`${scheme}://${fields}@${endpoint}`, 'paste')).toEqual([
+        target.id,
+      ])
       expect(proxySearchEndpoint(`${scheme}://${fields}@${endpoint}`)).toBe(
         endpoint
       )
       expect(
-        ids(` ${scheme.toUpperCase()}://${fields}%40x@${endpoint}/ `)
+        ids(` ${scheme.toUpperCase()}://${fields}%40x@${endpoint}/ `, 'paste')
       ).toEqual([target.id])
     }
   )
 
-  it('ignores trailing import fields and never selects a port prefix, label or exit IP', () => {
-    expect(ids(`${endpoint}:${fields}`)).toEqual([target.id])
+  it('keeps the host visible before the first port digit of a typed URL', () => {
+    expect(ids(`socks5://${fields}@203.0.113.47:`)).toContain(target.id)
+    expect(ids('http://[2001:db8::47]:')).toEqual(['px-v6'])
+  })
+
+  it('keeps typed port prefixes on the same host and ranks an exact match first', () => {
+    for (const prefix of ['', 'socks5://', `socks5h://${fields}@`, 'http://']) {
+      for (const port of ['1', '10', '108']) {
+        expect(ids(`${prefix}203.0.113.47:${port}`)).toEqual([
+          'px-longer',
+          target.id,
+        ])
+      }
+      expect(ids(`${prefix}${endpoint}`)).toEqual([target.id, 'px-longer'])
+      expect(ids(`${prefix}203.0.113.47:1081`)).toEqual([])
+    }
+  })
+
+  it('never expands a pasted port to a longer port, label or exit IP', () => {
+    expect(ids(`${endpoint}:${fields}`, 'paste')).toEqual([target.id])
     expect(proxySearchEndpoint(`${endpoint}:${fields}`)).toBe(endpoint)
-    expect(ids(`${endpoint}:${fields}@other.example.org:8080`)).toEqual([
-      target.id,
-    ])
-    expect(ids(endpoint)).toEqual([target.id])
-    expect(ids('203.0.113.47:108')).toEqual([])
-    expect(ids('203.0.113.99:1080')).toEqual([])
+    expect(
+      ids(`${endpoint}:${fields}@other.example.org:8080`, 'paste')
+    ).toEqual([target.id])
+    expect(ids(endpoint, 'paste')).toEqual([target.id])
+    expect(ids('203.0.113.47:108', 'paste')).toEqual([])
+    expect(ids(`socks5://${fields}@203.0.113.47:108`, 'paste')).toEqual([])
+    expect(ids('203.0.113.99:1080', 'paste')).toEqual([])
     expect(
       matchingProxies(entries, 'http://RELAY.example.org:80/')[0]?.reason
     ).toBe('已停用')
@@ -164,7 +186,9 @@ describe('proxy picker', () => {
     expect(ids(v6)).toEqual(['px-v6'])
     expect(ids(`socks5h://${fields}@${v6}`)).toEqual(['px-v6'])
     expect(ids(`${v6}:${fields}`)).toEqual(['px-v6'])
-    expect(ids('[2001:db8::47]:108')).toEqual([])
+    expect(ids('[2001:db8::47]:108', 'paste')).toEqual([])
+    expect(ids('[2001:db8::47]:108')).toEqual(['px-v6'])
+    expect(ids(`socks5://${fields}@[2001:db8::47]:1`)).toEqual(['px-v6'])
   })
 
   it('leads with the unnamed address and keeps its searchable id and shared seats', () => {
